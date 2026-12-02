@@ -1116,3 +1116,17 @@ fn left_and_right_arrows_step_chapters_across_books() {
     let pane = harness.state().session.panes.get("pane-1").unwrap();
     assert_eq!((pane.book_number, pane.chapter), (10, 50));
 }
+
+#[test]
+fn f11_toggles_fullscreen_in_workbench() {
+    let mut harness = workbench(1180.0, 760.0);
+    assert!(!harness.state().fullscreen);
+
+    harness.key_press(egui::Key::F11);
+    harness.run();
+    assert!(harness.state().fullscreen);
+
+    harness.key_press(egui::Key::F11);
+    harness.run();
+    assert!(!harness.state().fullscreen);
+}

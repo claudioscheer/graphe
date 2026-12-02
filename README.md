@@ -140,6 +140,7 @@ Permite inspecionar e editar dados do módulo instalado (conforme o tipo):
 | --------------------- | --------------------------------------------------- |
 | `Ctrl+Shift+F`        | Focar na pesquisa                                   |
 | `F3`                  | Diálogo de navegação (livro / capítulo / versículo) |
+| `F11`                 | Alternar modo tela cheia                            |
 | `Ctrl+,`              | Configurações                                       |
 | `Ctrl+E`              | Editor de módulo                                    |
 | `Ctrl+T`              | Seletor de tradução no painel ativo                 |

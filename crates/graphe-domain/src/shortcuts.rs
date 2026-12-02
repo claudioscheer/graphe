@@ -19,6 +19,7 @@ pub enum ShortcutAction {
     PreviousChapter,
     NextChapter,
     CloseOverlay,
+    ToggleFullscreen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +139,12 @@ pub const SHORTCUTS: &[Shortcut] = &[
         primary: false,
         shift: false,
     },
+    Shortcut {
+        action: ShortcutAction::ToggleFullscreen,
+        key: "F11",
+        primary: false,
+        shift: false,
+    },
 ];
 
 /// Verse navigation and copy are ignored while a text field or dialog has focus.
@@ -241,9 +248,13 @@ mod shortcut_tests {
             match_shortcut("Escape", false, false),
             Some(ShortcutAction::CloseOverlay)
         );
+        assert_eq!(
+            match_shortcut("F11", false, false),
+            Some(ShortcutAction::ToggleFullscreen)
+        );
         assert_eq!(primary_modifier_name(true), "Cmd");
         assert_eq!(primary_modifier_name(false), "Ctrl");
-        assert_eq!(SHORTCUTS.len(), 18);
+        assert_eq!(SHORTCUTS.len(), 19);
         assert!(suppressed_when_typing(ShortcutAction::SelectAllVerses));
         assert!(suppressed_when_typing(ShortcutAction::NextPane));
         assert!(suppressed_when_typing(ShortcutAction::VerseDown));
@@ -251,5 +262,6 @@ mod shortcut_tests {
         assert!(suppressed_when_typing(ShortcutAction::NextChapter));
         assert!(!suppressed_when_typing(ShortcutAction::OpenNavigation));
         assert!(!suppressed_when_typing(ShortcutAction::FocusSearch));
+        assert!(!suppressed_when_typing(ShortcutAction::ToggleFullscreen));
     }
 }

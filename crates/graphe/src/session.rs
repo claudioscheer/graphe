@@ -977,7 +977,8 @@ impl Session {
             ShortcutAction::ToggleTranslationPicker
             | ShortcutAction::CycleFavoriteTranslations
             | ShortcutAction::PreviousChapter
-            | ShortcutAction::NextChapter => {}
+            | ShortcutAction::NextChapter
+            | ShortcutAction::ToggleFullscreen => {}
         }
         Some(action)
     }
