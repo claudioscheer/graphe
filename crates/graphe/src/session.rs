@@ -974,8 +974,9 @@ impl Session {
             ShortcutAction::ExtendDown => self.move_verse(1, true),
             ShortcutAction::CloseOverlay => self.dialog = Dialog::None,
             ShortcutAction::NextPane => self.activate_next_pane(),
-            ShortcutAction::ToggleTranslationPicker | ShortcutAction::CycleFavoriteTranslations => {
-            }
+            ShortcutAction::ToggleTranslationPicker
+            | ShortcutAction::CycleFavoriteTranslations
+            | ShortcutAction::ToggleFullscreen => {}
         }
         Some(action)
     }
