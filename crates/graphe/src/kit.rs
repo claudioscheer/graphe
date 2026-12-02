@@ -1086,3 +1086,17 @@ fn click_mark(harness: &mut egui_kittest::Harness<'_, GrapheApp>, key: &str) {
     });
     harness.run();
 }
+
+#[test]
+fn f11_toggles_fullscreen_in_workbench() {
+    let mut harness = workbench(1180.0, 760.0);
+    assert!(!harness.state().fullscreen);
+
+    harness.key_press(egui::Key::F11);
+    harness.run();
+    assert!(harness.state().fullscreen);
+
+    harness.key_press(egui::Key::F11);
+    harness.run();
+    assert!(!harness.state().fullscreen);
+}

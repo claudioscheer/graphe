@@ -102,6 +102,7 @@ pub fn run() -> eframe::Result {
                 dict_info: None,
                 reload_feedback: None,
                 search_debounce: None,
+                fullscreen: false,
             }))
         }),
     )
@@ -138,6 +139,7 @@ pub(crate) struct GrapheApp {
     pub(crate) dict_info: Option<crate::dialogs::DictInfoState>,
     pub(crate) reload_feedback: Option<std::time::Instant>,
     pub(crate) search_debounce: Option<std::time::Instant>,
+    pub(crate) fullscreen: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -646,6 +648,7 @@ impl GrapheApp {
                 }
                 let name = match key {
                     egui::Key::F3 => "F3",
+                    egui::Key::F11 => "F11",
                     egui::Key::Escape => "Escape",
                     egui::Key::Tab => "Tab",
                     egui::Key::ArrowUp => "ArrowUp",
@@ -690,6 +693,14 @@ impl GrapheApp {
                 self.loaded_key.clear();
                 self.sync_active_chapter();
                 self.note_workspaces();
+            }
+            Some(ShortcutAction::ToggleFullscreen) => {
+                let current = ctx
+                    .input(|input| input.viewport().fullscreen)
+                    .unwrap_or(self.fullscreen);
+                let next = !current;
+                self.fullscreen = next;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(next));
             }
             _ => {}
         }
@@ -838,6 +849,7 @@ pub(crate) mod tests {
             dict_info: None,
             reload_feedback: None,
             search_debounce: None,
+            fullscreen: false,
         }
     }
 
