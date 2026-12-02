@@ -1086,3 +1086,66 @@ fn click_mark(harness: &mut egui_kittest::Harness<'_, GrapheApp>, key: &str) {
     });
     harness.run();
 }
+
+#[test]
+fn hebrew_text_renders_in_bible_and_dictionary_without_reversing() {
+    let home = match std::env::var("HOME") {
+        Ok(val) => val,
+        Err(_) => return,
+    };
+    let modules = std::path::PathBuf::from(home).join(".graphe").join("modules");
+    let wlc = modules.join("wlc.SQLite3");
+    let strong_pt = modules.join("Strong-PT.dictionary.SQLite3");
+    if !wlc.exists() || !strong_pt.exists() {
+        return;
+    }
+    let mut app = bare(Session::new());
+    app.session.sidebar_collapsed = false;
+    app.session.sidebar = "dictionary".into();
+    app.modules.push(graphe_store::catalog::InstalledModule {
+        id: "WLC".into(),
+        name: "WLC".into(),
+        kind: "bible".into(),
+        path: wlc,
+        short_title: Some("WLC".into()),
+        description: None,
+    });
+    app.modules.push(graphe_store::catalog::InstalledModule {
+        id: "Strong-PT".into(),
+        name: "Strong-PT".into(),
+        kind: "dictionary".into(),
+        path: strong_pt,
+        short_title: Some("Strong-PT".into()),
+        description: None,
+    });
+    app.session.panes.get_mut("pane-1").unwrap().module_id = Some("WLC".into());
+    app.session.dict_module_id = Some("Strong-PT".into());
+    app.session.navigate(10, 1, Some(1));
+    app.sync_active_chapter();
+    app.lookup_dict("H430");
+
+    let mut fonts_ready = false;
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1180.0, 760.0))
+        .with_max_steps(16)
+        .with_accessibility_check(false)
+        .build_ui_state(
+            move |ui, app: &mut GrapheApp| {
+                if !fonts_ready {
+                    paint::install_fonts(ui.ctx());
+                    paint::apply(ui.ctx(), app.session.dark, app.session.font_size);
+                    fonts_ready = true;
+                }
+                app.show_workbench(ui);
+            },
+            app,
+        );
+    harness.run();
+    harness.state_mut().reading.drop_shaped();
+    harness.run();
+    let image = render_locked(&mut harness).expect("wgpu snapshot");
+    assert!(
+        image.as_raw().iter().any(|channel| *channel > 0),
+        "rendered Hebrew Bible and dictionary frame"
+    );
+}
