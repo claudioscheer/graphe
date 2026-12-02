@@ -150,6 +150,7 @@ Permite inspecionar e editar dados do módulo instalado (conforme o tipo):
 | `Ctrl+C`              | Copiar versículos selecionados                      |
 | `Tab`                 | Alternar entre painéis                              |
 | `↑` / `↓`             | Navegar entre versículos                            |
+| `←` / `→`             | Navegar entre capítulos (inclusive entre livros)    |
 | `Shift+↑` / `Shift+↓` | Estender seleção de versículos                      |
 | `Escape`              | Fechar diálogos, overlays e menus                   |
 
