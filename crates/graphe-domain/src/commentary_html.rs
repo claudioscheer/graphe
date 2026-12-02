@@ -8,9 +8,16 @@
 use crate::bible_ref::{parse_bible_href, ParseBibleHrefOptions};
 use crate::commentary_ref::{ContinuationOptions, ReferenceContext, ReferenceMatcher};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BreakKind {
+    Line,
+    Paragraph,
+    Heading,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommentaryRun {
-    Break,
+    Break(BreakKind),
     Text {
         text: String,
         italic: bool,
@@ -74,7 +81,7 @@ pub fn plain_text(html: &str) -> String {
     let mut out = String::new();
     for run in render_commentary_html(html, None) {
         match run {
-            CommentaryRun::Break | CommentaryRun::ListItem { .. } => out.push('\n'),
+            CommentaryRun::Break(_) | CommentaryRun::ListItem { .. } => out.push('\n'),
             CommentaryRun::Text { text, .. } | CommentaryRun::Label { text } => out.push_str(&text),
             CommentaryRun::Link { label, .. } | CommentaryRun::DictLink { label, .. } => {
                 out.push_str(&label)
@@ -124,7 +131,7 @@ fn parse_html(html: &str, break_on_newline: bool) -> Vec<CommentaryRun> {
                     label_span > 0,
                     link.as_ref(),
                 );
-                push_break(&mut runs);
+                push_break(&mut runs, BreakKind::Line);
             } else {
                 buf.push('\n');
             }
@@ -169,25 +176,46 @@ fn parse_html(html: &str, break_on_newline: bool) -> Vec<CommentaryRun> {
                     "span" => label_span = (label_span - 1).max(0),
                     "a" => link = None,
                     "ol" => list_depth = list_depth.saturating_sub(1),
-                    "li" => push_break(&mut runs),
-                    "p" | "div" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" => {
-                        push_break(&mut runs)
+                    "li" => push_break(&mut runs, BreakKind::Line),
+                    "p" | "div" | "blockquote" => push_break(&mut runs, BreakKind::Paragraph),
+                    "tr" => push_break(&mut runs, BreakKind::Line),
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        bold = (bold - 1).max(0);
+                        push_break(&mut runs, BreakKind::Heading);
                     }
                     _ => {}
                 }
                 continue;
             }
             match name {
-                "br" | "hr" | "pb" => push_break(&mut runs),
-                "p" | "div" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" => {
-                    push_break(&mut runs);
+                "br" | "tr" => push_break(&mut runs, BreakKind::Line),
+                "hr" | "pb" | "p" | "div" | "blockquote" => {
+                    push_break(&mut runs, BreakKind::Paragraph);
+                }
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    push_break(&mut runs, BreakKind::Heading);
+                    bold += 1;
+                }
+                "td" | "th" => {
+                    let needs_space = match runs.last() {
+                        Some(CommentaryRun::Text { text, .. })
+                        | Some(CommentaryRun::Label { text })
+                        | Some(CommentaryRun::Link { label: text, .. })
+                        | Some(CommentaryRun::DictLink { label: text, .. }) => {
+                            !text.ends_with(char::is_whitespace)
+                        }
+                        _ => false,
+                    };
+                    if needs_space && !buf.ends_with(char::is_whitespace) {
+                        buf.push(' ');
+                    }
                 }
                 "em" | "i" => italic += 1,
                 "strong" | "b" => bold += 1,
                 "u" => underline += 1,
                 "ol" => list_depth = list_depth.saturating_add(1),
                 "li" => {
-                    push_break(&mut runs);
+                    push_break(&mut runs, BreakKind::Line);
                     runs.push(CommentaryRun::ListItem {
                         depth: list_depth.saturating_sub(1),
                     });
@@ -565,7 +593,7 @@ fn flush(
     // `<li> item</li>` as `item`, which is what commentary offsets already use.
     if matches!(
         runs.last(),
-        Some(CommentaryRun::Break) | Some(CommentaryRun::ListItem { .. }) | None
+        Some(CommentaryRun::Break(_)) | Some(CommentaryRun::ListItem { .. }) | None
     ) {
         text = text.trim_start().to_string();
     }
@@ -620,11 +648,14 @@ fn normalize_space(text: &str) -> String {
     out
 }
 
-fn push_break(runs: &mut Vec<CommentaryRun>) {
-    if matches!(runs.last(), Some(CommentaryRun::Break) | None) {
-        return;
+fn push_break(runs: &mut Vec<CommentaryRun>, kind: BreakKind) {
+    match runs.last_mut() {
+        None => {}
+        Some(CommentaryRun::Break(existing)) => {
+            *existing = (*existing).max(kind);
+        }
+        Some(_) => runs.push(CommentaryRun::Break(kind)),
     }
-    runs.push(CommentaryRun::Break);
 }
 
 #[cfg(test)]
@@ -665,7 +696,7 @@ mod tests {
                 ..
             } if label.contains("Gênesis 10.1")
         )));
-        assert!(runs.iter().any(|run| matches!(run, CommentaryRun::Break)));
+        assert!(runs.iter().any(|run| matches!(run, CommentaryRun::Break(_))));
     }
 
     #[test]
@@ -713,7 +744,7 @@ mod tests {
         )));
         assert!(
             runs.iter()
-                .filter(|run| matches!(run, CommentaryRun::Break))
+                .filter(|run| matches!(run, CommentaryRun::Break(_)))
                 .count()
                 >= 2
         );
@@ -746,7 +777,7 @@ mod tests {
     #[test]
     fn entry_runs_break_on_a_literal_newline() {
         let runs = render_entry_runs("primeiro\nsegundo", None);
-        assert!(runs.iter().any(|run| matches!(run, CommentaryRun::Break)));
+        assert!(runs.iter().any(|run| matches!(run, CommentaryRun::Break(_))));
         assert!(runs
             .iter()
             .any(|run| matches!(run, CommentaryRun::Text { text, .. } if text == "primeiro")));
@@ -758,7 +789,7 @@ mod tests {
     #[test]
     fn commentary_html_keeps_a_newline_inside_the_paragraph() {
         let runs = render_commentary_html("primeiro\r\nsegundo", None);
-        assert!(runs.iter().all(|run| !matches!(run, CommentaryRun::Break)));
+        assert!(runs.iter().all(|run| !matches!(run, CommentaryRun::Break(_))));
         assert!(runs.iter().any(
             |run| matches!(run, CommentaryRun::Text { text, .. } if text == "primeiro segundo")
         ));
@@ -840,10 +871,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn distinguishes_line_paragraph_heading_breaks_and_table_cells() {
+        let html = "Line 1<br>Line 2</p><p>Para 2<h3>Title</h3><table><tr><td>Cell A</td><td>Cell B</td></tr></table>";
+        let runs = render_commentary_html(html, None);
+        assert!(runs.contains(&CommentaryRun::Break(BreakKind::Line)));
+        assert!(runs.contains(&CommentaryRun::Break(BreakKind::Paragraph)));
+        assert!(runs.contains(&CommentaryRun::Break(BreakKind::Heading)));
+        assert!(runs.iter().any(|run| matches!(
+            run,
+            CommentaryRun::Text { text, bold: true, .. } if text == "Title"
+        )));
+        assert!(dump(&runs).contains("Cell A Cell B"));
+    }
+
     fn dump(runs: &[CommentaryRun]) -> String {
         runs.iter()
             .map(|run| match run {
-                CommentaryRun::Break | CommentaryRun::ListItem { .. } => "\n".to_string(),
+                CommentaryRun::Break(_) | CommentaryRun::ListItem { .. } => "\n".to_string(),
                 CommentaryRun::Text { text, .. } | CommentaryRun::Label { text } => text.clone(),
                 CommentaryRun::Link { label, .. } | CommentaryRun::DictLink { label, .. } => {
                     label.clone()

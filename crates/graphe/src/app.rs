@@ -6164,7 +6164,7 @@ pub(crate) mod tests {
         let mut pieces = Vec::new();
         for run in runs {
             match run {
-                graphe_domain::commentary_html::CommentaryRun::Break => {
+                graphe_domain::commentary_html::CommentaryRun::Break(_) => {
                     pieces.push(crate::study::CommentaryPiece::Break)
                 }
                 graphe_domain::commentary_html::CommentaryRun::Text {
