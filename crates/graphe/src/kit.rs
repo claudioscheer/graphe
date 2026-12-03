@@ -1148,6 +1148,21 @@ fn hebrew_text_renders_in_bible_and_dictionary_without_reversing() {
         image.as_raw().iter().any(|channel| *channel > 0),
         "rendered Hebrew Bible and dictionary frame"
     );
+
+    // Verify switching UI languages (pt -> en -> es) and dark theme keeps
+    // both Hebrew and Latin text rendering intact.
+    for (lang, dark) in [("pt", false), ("en", true), ("es", false), ("en", false)] {
+        i18n::set_lang(lang);
+        harness.state_mut().session.dark = dark;
+        harness.run();
+        harness.state_mut().reading.drop_shaped();
+        harness.run();
+        let img = render_locked(&mut harness).expect("wgpu language/theme snapshot");
+        assert!(
+            img.as_raw().iter().any(|channel| *channel > 0),
+            "rendered {lang} frame (dark={dark})"
+        );
+    }
 }
 
 #[test]
