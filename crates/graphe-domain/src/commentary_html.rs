@@ -8,9 +8,16 @@
 use crate::bible_ref::{parse_bible_href, ParseBibleHrefOptions};
 use crate::commentary_ref::{ContinuationOptions, ReferenceContext, ReferenceMatcher};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BreakKind {
+    Line,
+    Paragraph,
+    Heading,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommentaryRun {
-    Break,
+    Break(BreakKind),
     Text {
         text: String,
         italic: bool,
@@ -74,7 +81,7 @@ pub fn plain_text(html: &str) -> String {
     let mut out = String::new();
     for run in render_commentary_html(html, None) {
         match run {
-            CommentaryRun::Break | CommentaryRun::ListItem { .. } => out.push('\n'),
+            CommentaryRun::Break(_) | CommentaryRun::ListItem { .. } => out.push('\n'),
             CommentaryRun::Text { text, .. } | CommentaryRun::Label { text } => out.push_str(&text),
             CommentaryRun::Link { label, .. } | CommentaryRun::DictLink { label, .. } => {
                 out.push_str(&label)
@@ -124,7 +131,7 @@ fn parse_html(html: &str, break_on_newline: bool) -> Vec<CommentaryRun> {
                     label_span > 0,
                     link.as_ref(),
                 );
-                push_break(&mut runs);
+                push_break(&mut runs, BreakKind::Line);
             } else {
                 buf.push('\n');
             }
@@ -169,25 +176,46 @@ fn parse_html(html: &str, break_on_newline: bool) -> Vec<CommentaryRun> {
                     "span" => label_span = (label_span - 1).max(0),
                     "a" => link = None,
                     "ol" => list_depth = list_depth.saturating_sub(1),
-                    "li" => push_break(&mut runs),
-                    "p" | "div" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" => {
-                        push_break(&mut runs)
+                    "li" => push_break(&mut runs, BreakKind::Line),
+                    "p" | "div" | "blockquote" => push_break(&mut runs, BreakKind::Paragraph),
+                    "tr" => push_break(&mut runs, BreakKind::Line),
+                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                        bold = (bold - 1).max(0);
+                        push_break(&mut runs, BreakKind::Heading);
                     }
                     _ => {}
                 }
                 continue;
             }
             match name {
-                "br" | "hr" | "pb" => push_break(&mut runs),
-                "p" | "div" | "tr" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" => {
-                    push_break(&mut runs);
+                "br" | "tr" => push_break(&mut runs, BreakKind::Line),
+                "hr" | "pb" | "p" | "div" | "blockquote" => {
+                    push_break(&mut runs, BreakKind::Paragraph);
+                }
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    push_break(&mut runs, BreakKind::Heading);
+                    bold += 1;
+                }
+                "td" | "th" => {
+                    let needs_space = match runs.last() {
+                        Some(CommentaryRun::Text { text, .. })
+                        | Some(CommentaryRun::Label { text })
+                        | Some(CommentaryRun::Link { label: text, .. })
+                        | Some(CommentaryRun::DictLink { label: text, .. }) => {
+                            !text.ends_with(char::is_whitespace)
+                        }
+                        _ => false,
+                    };
+                    if needs_space && !buf.ends_with(char::is_whitespace) {
+                        buf.push(' ');
+                    }
                 }
                 "em" | "i" => italic += 1,
                 "strong" | "b" => bold += 1,
                 "u" => underline += 1,
                 "ol" => list_depth = list_depth.saturating_add(1),
                 "li" => {
-                    push_break(&mut runs);
+                    push_break(&mut runs, BreakKind::Line);
                     runs.push(CommentaryRun::ListItem {
                         depth: list_depth.saturating_sub(1),
                     });
@@ -536,6 +564,8 @@ fn read_entity(chars: &[char], index: usize) -> Option<(String, usize)> {
     } else if let Some(dec) = body.strip_prefix('#') {
         let code = dec.parse::<u32>().ok()?;
         char::from_u32(code)?.to_string()
+    } else if let Some(named) = named_entity(&body) {
+        named.to_string()
     } else {
         match body.to_ascii_lowercase().as_str() {
             "amp" => "&".to_string(),
@@ -548,6 +578,227 @@ fn read_entity(chars: &[char], index: usize) -> Option<(String, usize)> {
         }
     };
     Some((text, next))
+}
+
+fn named_entity(name: &str) -> Option<&'static str> {
+    match name {
+        // Core XML/HTML
+        "amp" => Some("&"),
+        "lt" => Some("<"),
+        "gt" => Some(">"),
+        "quot" => Some("\""),
+        "apos" => Some("'"),
+        "nbsp" => Some(" "),
+        // Latin-1 symbols & punctuation
+        "iexcl" => Some("\u{00A1}"),
+        "cent" => Some("\u{00A2}"),
+        "pound" => Some("\u{00A3}"),
+        "curren" => Some("\u{00A4}"),
+        "yen" => Some("\u{00A5}"),
+        "brvbar" => Some("\u{00A6}"),
+        "sect" => Some("\u{00A7}"),
+        "uml" => Some("\u{00A8}"),
+        "copy" => Some("\u{00A9}"),
+        "ordf" => Some("\u{00AA}"),
+        "laquo" => Some("\u{00AB}"),
+        "not" => Some("\u{00AC}"),
+        "shy" => Some("\u{00AD}"),
+        "reg" => Some("\u{00AE}"),
+        "macr" => Some("\u{00AF}"),
+        "deg" => Some("\u{00B0}"),
+        "plusmn" => Some("\u{00B1}"),
+        "sup2" => Some("\u{00B2}"),
+        "sup3" => Some("\u{00B3}"),
+        "acute" => Some("\u{00B4}"),
+        "micro" => Some("\u{00B5}"),
+        "para" => Some("\u{00B6}"),
+        "middot" => Some("\u{00B7}"),
+        "cedil" => Some("\u{00B8}"),
+        "sup1" => Some("\u{00B9}"),
+        "ordm" => Some("\u{00BA}"),
+        "raquo" => Some("\u{00BB}"),
+        "frac14" => Some("\u{00BC}"),
+        "frac12" => Some("\u{00BD}"),
+        "frac34" => Some("\u{00BE}"),
+        "iquest" => Some("\u{00BF}"),
+        // Latin-1 letters
+        "Agrave" => Some("À"),
+        "Aacute" => Some("Á"),
+        "Acirc" => Some("Â"),
+        "Atilde" => Some("Ã"),
+        "Auml" => Some("Ä"),
+        "Aring" => Some("Å"),
+        "AElig" => Some("Æ"),
+        "Ccedil" => Some("Ç"),
+        "Egrave" => Some("È"),
+        "Eacute" => Some("É"),
+        "Ecirc" => Some("Ê"),
+        "Euml" => Some("Ë"),
+        "Igrave" => Some("Ì"),
+        "Iacute" => Some("Í"),
+        "Icirc" => Some("Î"),
+        "Iuml" => Some("Ï"),
+        "ETH" => Some("Ð"),
+        "Ntilde" => Some("Ñ"),
+        "Ograve" => Some("Ò"),
+        "Oacute" => Some("Ó"),
+        "Ocirc" => Some("Ô"),
+        "Otilde" => Some("Õ"),
+        "Ouml" => Some("Ö"),
+        "times" => Some("×"),
+        "Oslash" => Some("Ø"),
+        "Ugrave" => Some("Ù"),
+        "Uacute" => Some("Ú"),
+        "Ucirc" => Some("Û"),
+        "Uuml" => Some("Ü"),
+        "Yacute" => Some("Ý"),
+        "THORN" => Some("Þ"),
+        "szlig" => Some("ß"),
+        "agrave" => Some("à"),
+        "aacute" => Some("á"),
+        "acirc" => Some("â"),
+        "atilde" => Some("ã"),
+        "auml" => Some("ä"),
+        "aring" => Some("å"),
+        "aelig" => Some("æ"),
+        "ccedil" => Some("ç"),
+        "egrave" => Some("è"),
+        "eacute" => Some("é"),
+        "ecirc" => Some("ê"),
+        "euml" => Some("ë"),
+        "igrave" => Some("ì"),
+        "iacute" => Some("í"),
+        "icirc" => Some("î"),
+        "iuml" => Some("ï"),
+        "eth" => Some("ð"),
+        "ntilde" => Some("ñ"),
+        "ograve" => Some("ò"),
+        "oacute" => Some("ó"),
+        "ocirc" => Some("ô"),
+        "otilde" => Some("õ"),
+        "ouml" => Some("ö"),
+        "divide" => Some("÷"),
+        "oslash" => Some("ø"),
+        "ugrave" => Some("ù"),
+        "uacute" => Some("ú"),
+        "ucirc" => Some("û"),
+        "uuml" => Some("ü"),
+        "yacute" => Some("ý"),
+        "thorn" => Some("þ"),
+        "yuml" => Some("ÿ"),
+        // Latin Extended-A/B & spacing
+        "OElig" => Some("Œ"),
+        "oelig" => Some("œ"),
+        "Scaron" => Some("Š"),
+        "scaron" => Some("š"),
+        "Yuml" => Some("Ÿ"),
+        "fnof" => Some("ƒ"),
+        "circ" => Some("ˆ"),
+        "tilde" => Some("˜"),
+        "ensp" => Some("\u{2002}"),
+        "emsp" => Some("\u{2003}"),
+        "thinsp" => Some("\u{2009}"),
+        "zwnj" => Some("\u{200C}"),
+        "zwj" => Some("\u{200D}"),
+        "lrm" => Some("\u{200E}"),
+        "rlm" => Some("\u{200F}"),
+        // Greek
+        "Alpha" => Some("Α"),
+        "Beta" => Some("Β"),
+        "Gamma" => Some("Γ"),
+        "Delta" => Some("Δ"),
+        "Epsilon" => Some("Ε"),
+        "Zeta" => Some("Ζ"),
+        "Eta" => Some("Η"),
+        "Theta" => Some("Θ"),
+        "Iota" => Some("Ι"),
+        "Kappa" => Some("Κ"),
+        "Lambda" => Some("Λ"),
+        "Mu" => Some("Μ"),
+        "Nu" => Some("Ν"),
+        "Xi" => Some("Ξ"),
+        "Omicron" => Some("Ο"),
+        "Pi" => Some("Π"),
+        "Rho" => Some("Ρ"),
+        "Sigma" => Some("Σ"),
+        "Tau" => Some("Τ"),
+        "Upsilon" => Some("Υ"),
+        "Phi" => Some("Φ"),
+        "Chi" => Some("Χ"),
+        "Psi" => Some("Ψ"),
+        "Omega" => Some("Ω"),
+        "alpha" => Some("α"),
+        "beta" => Some("β"),
+        "gamma" => Some("γ"),
+        "delta" => Some("δ"),
+        "epsilon" => Some("ε"),
+        "zeta" => Some("ζ"),
+        "eta" => Some("η"),
+        "theta" => Some("θ"),
+        "iota" => Some("ι"),
+        "kappa" => Some("κ"),
+        "lambda" => Some("λ"),
+        "mu" => Some("μ"),
+        "nu" => Some("ν"),
+        "xi" => Some("ξ"),
+        "omicron" => Some("ο"),
+        "pi" => Some("π"),
+        "rho" => Some("ρ"),
+        "sigmaf" => Some("ς"),
+        "sigma" => Some("σ"),
+        "tau" => Some("τ"),
+        "upsilon" => Some("υ"),
+        "phi" => Some("φ"),
+        "chi" => Some("χ"),
+        "psi" => Some("ψ"),
+        "omega" => Some("ω"),
+        "thetasym" => Some("ϑ"),
+        "upsih" => Some("ϒ"),
+        "piv" => Some("ϖ"),
+        // General punctuation, symbols, arrows, math
+        "ndash" => Some("–"),
+        "mdash" => Some("—"),
+        "lsquo" => Some("‘"),
+        "rsquo" => Some("’"),
+        "sbquo" => Some("‚"),
+        "ldquo" => Some("“"),
+        "rdquo" => Some("”"),
+        "bdquo" => Some("„"),
+        "dagger" => Some("†"),
+        "Dagger" => Some("‡"),
+        "bull" => Some("•"),
+        "hellip" => Some("…"),
+        "permil" => Some("‰"),
+        "prime" => Some("′"),
+        "Prime" => Some("″"),
+        "lsaquo" => Some("‹"),
+        "rsaquo" => Some("›"),
+        "oline" => Some("‾"),
+        "frasl" => Some("⁄"),
+        "euro" => Some("€"),
+        "trade" => Some("™"),
+        "larr" => Some("←"),
+        "uarr" => Some("↑"),
+        "rarr" => Some("→"),
+        "darr" => Some("↓"),
+        "harr" => Some("↔"),
+        "crarr" => Some("↵"),
+        "lArr" => Some("⇐"),
+        "uArr" => Some("⇑"),
+        "rArr" => Some("⇒"),
+        "dArr" => Some("⇓"),
+        "hArr" => Some("⇔"),
+        "minus" => Some("−"),
+        "lowast" => Some("∗"),
+        "radic" => Some("√"),
+        "infin" => Some("∞"),
+        "asymp" => Some("≈"),
+        "ne" => Some("≠"),
+        "equiv" => Some("≡"),
+        "le" => Some("≤"),
+        "ge" => Some("≥"),
+        _ => None,
+    }
 }
 
 fn flush(
@@ -565,7 +816,7 @@ fn flush(
     // `<li> item</li>` as `item`, which is what commentary offsets already use.
     if matches!(
         runs.last(),
-        Some(CommentaryRun::Break) | Some(CommentaryRun::ListItem { .. }) | None
+        Some(CommentaryRun::Break(_)) | Some(CommentaryRun::ListItem { .. }) | None
     ) {
         text = text.trim_start().to_string();
     }
@@ -620,11 +871,14 @@ fn normalize_space(text: &str) -> String {
     out
 }
 
-fn push_break(runs: &mut Vec<CommentaryRun>) {
-    if matches!(runs.last(), Some(CommentaryRun::Break) | None) {
-        return;
+fn push_break(runs: &mut Vec<CommentaryRun>, kind: BreakKind) {
+    match runs.last_mut() {
+        None => {}
+        Some(CommentaryRun::Break(existing)) => {
+            *existing = (*existing).max(kind);
+        }
+        Some(_) => runs.push(CommentaryRun::Break(kind)),
     }
-    runs.push(CommentaryRun::Break);
 }
 
 #[cfg(test)]
@@ -665,7 +919,7 @@ mod tests {
                 ..
             } if label.contains("Gênesis 10.1")
         )));
-        assert!(runs.iter().any(|run| matches!(run, CommentaryRun::Break)));
+        assert!(runs.iter().any(|run| matches!(run, CommentaryRun::Break(_))));
     }
 
     #[test]
@@ -713,7 +967,7 @@ mod tests {
         )));
         assert!(
             runs.iter()
-                .filter(|run| matches!(run, CommentaryRun::Break))
+                .filter(|run| matches!(run, CommentaryRun::Break(_)))
                 .count()
                 >= 2
         );
@@ -746,7 +1000,7 @@ mod tests {
     #[test]
     fn entry_runs_break_on_a_literal_newline() {
         let runs = render_entry_runs("primeiro\nsegundo", None);
-        assert!(runs.iter().any(|run| matches!(run, CommentaryRun::Break)));
+        assert!(runs.iter().any(|run| matches!(run, CommentaryRun::Break(_))));
         assert!(runs
             .iter()
             .any(|run| matches!(run, CommentaryRun::Text { text, .. } if text == "primeiro")));
@@ -758,7 +1012,7 @@ mod tests {
     #[test]
     fn commentary_html_keeps_a_newline_inside_the_paragraph() {
         let runs = render_commentary_html("primeiro\r\nsegundo", None);
-        assert!(runs.iter().all(|run| !matches!(run, CommentaryRun::Break)));
+        assert!(runs.iter().all(|run| !matches!(run, CommentaryRun::Break(_))));
         assert!(runs.iter().any(
             |run| matches!(run, CommentaryRun::Text { text, .. } if text == "primeiro segundo")
         ));
@@ -840,10 +1094,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn decodes_latin_greek_and_punctuation_named_entities() {
+        let html = "Jord&atilde;o, Confer&ecirc;ncia B&iacute;b.: &Aacute;gua &Ccedil; &alpha;&Omega; &mdash; &ldquo;teste&rdquo; &unknown;";
+        let runs = render_commentary_html(html, None);
+        assert_eq!(
+            dump(&runs),
+            "Jordão, Conferência Bíb.: Água Ç αΩ — “teste” &unknown;"
+        );
+    }
+
+    #[test]
+    fn distinguishes_line_paragraph_heading_breaks_and_table_cells() {
+        let html = "Line 1<br>Line 2</p><p>Para 2<h3>Title</h3><table><tr><td>Cell A</td><td>Cell B</td></tr></table>";
+        let runs = render_commentary_html(html, None);
+        assert!(runs.contains(&CommentaryRun::Break(BreakKind::Line)));
+        assert!(runs.contains(&CommentaryRun::Break(BreakKind::Paragraph)));
+        assert!(runs.contains(&CommentaryRun::Break(BreakKind::Heading)));
+        assert!(runs.iter().any(|run| matches!(
+            run,
+            CommentaryRun::Text { text, bold: true, .. } if text == "Title"
+        )));
+        assert!(dump(&runs).contains("Cell A Cell B"));
+    }
+
     fn dump(runs: &[CommentaryRun]) -> String {
         runs.iter()
             .map(|run| match run {
-                CommentaryRun::Break | CommentaryRun::ListItem { .. } => "\n".to_string(),
+                CommentaryRun::Break(_) | CommentaryRun::ListItem { .. } => "\n".to_string(),
                 CommentaryRun::Text { text, .. } | CommentaryRun::Label { text } => text.clone(),
                 CommentaryRun::Link { label, .. } | CommentaryRun::DictLink { label, .. } => {
                     label.clone()

@@ -1720,6 +1720,8 @@ pub(crate) enum CommentaryPiece {
     },
     Heading(String),
     Break,
+    ParagraphBreak,
+    HeadingBreak,
     Link {
         label: String,
         book: i64,
@@ -2208,6 +2210,7 @@ const COMMENTARY_FULL_CHARS: usize = 24_000;
 fn piece_char_len(piece: &CommentaryPiece) -> usize {
     match piece {
         CommentaryPiece::Break => 1,
+        CommentaryPiece::ParagraphBreak | CommentaryPiece::HeadingBreak => 2,
         CommentaryPiece::Text(text)
         | CommentaryPiece::Heading(text)
         | CommentaryPiece::Rich { text, .. }
@@ -2448,6 +2451,12 @@ fn pieces_fingerprint(pieces: &[CommentaryPiece]) -> u64 {
             CommentaryPiece::Break => {
                 4u8.hash(&mut hasher);
             }
+            CommentaryPiece::ParagraphBreak => {
+                5u8.hash(&mut hasher);
+            }
+            CommentaryPiece::HeadingBreak => {
+                6u8.hash(&mut hasher);
+            }
             CommentaryPiece::Link {
                 label,
                 book,
@@ -2487,8 +2496,7 @@ fn pieces_from_entries(
     let mut chars = 0usize;
     for entry in entries {
         if !pieces.is_empty() {
-            pieces.push(CommentaryPiece::Break);
-            pieces.push(CommentaryPiece::Break);
+            pieces.push(CommentaryPiece::HeadingBreak);
             chars += 2;
         }
         let end = entry.verse_to.unwrap_or(entry.verse_from);
@@ -2500,16 +2508,25 @@ fn pieces_from_entries(
         };
         chars += heading.chars().count();
         pieces.push(CommentaryPiece::Heading(heading));
-        pieces.push(CommentaryPiece::Break);
-        chars += 1;
+        pieces.push(CommentaryPiece::ParagraphBreak);
+        chars += 2;
         let runs =
             graphe_domain::commentary_html::render_commentary_html(&entry.text, Some(matcher));
         let mut at_break = true;
         for run in runs {
             match run {
-                graphe_domain::commentary_html::CommentaryRun::Break => {
-                    pieces.push(CommentaryPiece::Break);
-                    chars += 1;
+                graphe_domain::commentary_html::CommentaryRun::Break(kind) => {
+                    let piece = match kind {
+                        graphe_domain::commentary_html::BreakKind::Line => CommentaryPiece::Break,
+                        graphe_domain::commentary_html::BreakKind::Paragraph => {
+                            CommentaryPiece::ParagraphBreak
+                        }
+                        graphe_domain::commentary_html::BreakKind::Heading => {
+                            CommentaryPiece::HeadingBreak
+                        }
+                    };
+                    chars += piece_char_len(&piece);
+                    pieces.push(piece);
                     at_break = true;
                 }
                 // Item separation comes from the breaks around it; the item
@@ -2820,6 +2837,24 @@ pub(crate) fn commentary_layout(
     for piece in pieces {
         match piece {
             CommentaryPiece::Break => push_chars(&mut job, &mut chars, "\n", body.clone()),
+            CommentaryPiece::ParagraphBreak => {
+                push_chars(&mut job, &mut chars, "\n", body.clone());
+                push_chars(
+                    &mut job,
+                    &mut chars,
+                    "\n",
+                    text_format((font * 0.45).max(6.0), text_color),
+                );
+            }
+            CommentaryPiece::HeadingBreak => {
+                push_chars(&mut job, &mut chars, "\n", body.clone());
+                push_chars(
+                    &mut job,
+                    &mut chars,
+                    "\n",
+                    text_format((font * 0.65).max(8.0), text_color),
+                );
+            }
             CommentaryPiece::Heading(text) => {
                 push_chars(&mut job, &mut chars, text, heading.clone())
             }
@@ -3056,6 +3091,7 @@ mod tests {
                 | CommentaryPiece::Rich { text, .. } => text.clone(),
                 CommentaryPiece::Link { label, .. } => label.clone(),
                 CommentaryPiece::Break => "\n".into(),
+                CommentaryPiece::ParagraphBreak | CommentaryPiece::HeadingBreak => "\n\n".into(),
             })
             .collect();
         assert!(!dumped.contains('<'), "{dumped}");
@@ -3281,5 +3317,60 @@ mod tests {
             }
         }
         panic!("missing {ch}");
+    }
+
+    #[test]
+    fn commentary_paragraph_and_heading_breaks_add_vertical_spacing() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(480.0, 320.0),
+        ));
+        let _ = ctx.run_test_ui(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let line = super::commentary_layout(
+                    ui,
+                    &[
+                        CommentaryPiece::Text("Alpha".into()),
+                        CommentaryPiece::Break,
+                        CommentaryPiece::Text("Beta".into()),
+                    ],
+                    320.0,
+                    20.0,
+                    egui::Color32::BLACK,
+                    egui::Color32::BLUE,
+                )
+                .0;
+                let para = super::commentary_layout(
+                    ui,
+                    &[
+                        CommentaryPiece::Text("Alpha".into()),
+                        CommentaryPiece::ParagraphBreak,
+                        CommentaryPiece::Text("Beta".into()),
+                    ],
+                    320.0,
+                    20.0,
+                    egui::Color32::BLACK,
+                    egui::Color32::BLUE,
+                )
+                .0;
+                let heading = super::commentary_layout(
+                    ui,
+                    &[
+                        CommentaryPiece::Text("Alpha".into()),
+                        CommentaryPiece::HeadingBreak,
+                        CommentaryPiece::Text("Beta".into()),
+                    ],
+                    320.0,
+                    20.0,
+                    egui::Color32::BLACK,
+                    egui::Color32::BLUE,
+                )
+                .0;
+                assert!(para.rect.height() > line.rect.height());
+                assert!(heading.rect.height() > para.rect.height());
+            });
+        });
     }
 }

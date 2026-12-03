@@ -1222,6 +1222,7 @@ pub(crate) fn show_html(
                 blocks[index - 1].from_list,
                 block.from_list,
                 block.depth,
+                block.break_kind,
             ));
         }
         let action = paint_dict_block(ui, block, size, text, muted, link);
@@ -1244,11 +1245,17 @@ struct DictSpan {
 struct DictBlock {
     depth: u8,
     from_list: bool,
+    break_kind: graphe_domain::commentary_html::BreakKind,
     mark: Option<String>,
     spans: Vec<DictSpan>,
 }
 
-fn dict_block_gap(previous_list: bool, this_list: bool, depth: u8) -> f32 {
+fn dict_block_gap(
+    previous_list: bool,
+    this_list: bool,
+    depth: u8,
+    break_kind: graphe_domain::commentary_html::BreakKind,
+) -> f32 {
     if !previous_list && this_list {
         if depth == 0 {
             14.0
@@ -1262,7 +1269,11 @@ fn dict_block_gap(previous_list: bool, this_list: bool, depth: u8) -> f32 {
             4.0
         }
     } else {
-        8.0
+        match break_kind {
+            graphe_domain::commentary_html::BreakKind::Line => 2.0,
+            graphe_domain::commentary_html::BreakKind::Paragraph => 8.0,
+            graphe_domain::commentary_html::BreakKind::Heading => 12.0,
+        }
     }
 }
 
@@ -1270,22 +1281,26 @@ fn dict_blocks(
     html: &str,
     matcher: Option<&graphe_domain::commentary_ref::ReferenceMatcher>,
 ) -> Vec<DictBlock> {
+    use graphe_domain::commentary_html::BreakKind;
     let formatted = graphe_domain::dict::format_definition(html);
     let runs = graphe_domain::commentary_html::render_entry_runs(&formatted, matcher);
     let mut blocks = Vec::new();
     let mut depth = 0u8;
     let mut from_list = false;
+    let mut break_kind = BreakKind::Paragraph;
     let mut spans = Vec::new();
     let mut mark = None;
     for run in runs {
         match run {
             graphe_domain::commentary_html::CommentaryRun::ListItem { depth: next } => {
-                take_block(&mut blocks, &mut spans, &mut mark, depth, from_list);
+                take_block(&mut blocks, &mut spans, &mut mark, depth, from_list, break_kind);
                 depth = next;
                 from_list = true;
+                break_kind = BreakKind::Line;
             }
-            graphe_domain::commentary_html::CommentaryRun::Break => {
-                take_block(&mut blocks, &mut spans, &mut mark, depth, from_list);
+            graphe_domain::commentary_html::CommentaryRun::Break(kind) => {
+                take_block(&mut blocks, &mut spans, &mut mark, depth, from_list, break_kind);
+                break_kind = kind;
             }
             graphe_domain::commentary_html::CommentaryRun::Label { text } => {
                 if mark.is_none() && !text.is_empty() {
@@ -1356,7 +1371,7 @@ fn dict_blocks(
             }
         }
     }
-    take_block(&mut blocks, &mut spans, &mut mark, depth, from_list);
+    take_block(&mut blocks, &mut spans, &mut mark, depth, from_list, break_kind);
     blocks
 }
 
@@ -1372,6 +1387,7 @@ fn take_block(
     mark: &mut Option<String>,
     depth: u8,
     from_list: bool,
+    break_kind: graphe_domain::commentary_html::BreakKind,
 ) {
     if spans.iter().all(|span| span.text.trim().is_empty()) {
         spans.clear();
@@ -1381,6 +1397,7 @@ fn take_block(
     blocks.push(DictBlock {
         depth,
         from_list,
+        break_kind,
         mark: mark.take(),
         spans: std::mem::take(spans),
     });
@@ -1898,5 +1915,12 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn dictionary_blocks_distinguish_line_paragraph_and_heading_gaps() {
+        use graphe_domain::commentary_html::BreakKind;
+        assert!(dict_block_gap(false, false, 0, BreakKind::Line) < dict_block_gap(false, false, 0, BreakKind::Paragraph));
+        assert!(dict_block_gap(false, false, 0, BreakKind::Paragraph) < dict_block_gap(false, false, 0, BreakKind::Heading));
     }
 }

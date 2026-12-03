@@ -16,7 +16,10 @@ pub enum ShortcutAction {
     VerseDown,
     ExtendUp,
     ExtendDown,
+    PreviousChapter,
+    NextChapter,
     CloseOverlay,
+    ToggleFullscreen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,8 +122,26 @@ pub const SHORTCUTS: &[Shortcut] = &[
         shift: true,
     },
     Shortcut {
+        action: ShortcutAction::PreviousChapter,
+        key: "ArrowLeft",
+        primary: false,
+        shift: false,
+    },
+    Shortcut {
+        action: ShortcutAction::NextChapter,
+        key: "ArrowRight",
+        primary: false,
+        shift: false,
+    },
+    Shortcut {
         action: ShortcutAction::CloseOverlay,
         key: "Escape",
+        primary: false,
+        shift: false,
+    },
+    Shortcut {
+        action: ShortcutAction::ToggleFullscreen,
+        key: "F11",
         primary: false,
         shift: false,
     },
@@ -137,6 +158,8 @@ pub fn suppressed_when_typing(action: ShortcutAction) -> bool {
             | ShortcutAction::VerseDown
             | ShortcutAction::ExtendUp
             | ShortcutAction::ExtendDown
+            | ShortcutAction::PreviousChapter
+            | ShortcutAction::NextChapter
     )
 }
 
@@ -214,16 +237,31 @@ mod shortcut_tests {
             Some(ShortcutAction::ExtendUp)
         );
         assert_eq!(
+            match_shortcut("ArrowLeft", false, false),
+            Some(ShortcutAction::PreviousChapter)
+        );
+        assert_eq!(
+            match_shortcut("ArrowRight", false, false),
+            Some(ShortcutAction::NextChapter)
+        );
+        assert_eq!(
             match_shortcut("Escape", false, false),
             Some(ShortcutAction::CloseOverlay)
         );
+        assert_eq!(
+            match_shortcut("F11", false, false),
+            Some(ShortcutAction::ToggleFullscreen)
+        );
         assert_eq!(primary_modifier_name(true), "Cmd");
         assert_eq!(primary_modifier_name(false), "Ctrl");
-        assert_eq!(SHORTCUTS.len(), 16);
+        assert_eq!(SHORTCUTS.len(), 19);
         assert!(suppressed_when_typing(ShortcutAction::SelectAllVerses));
         assert!(suppressed_when_typing(ShortcutAction::NextPane));
         assert!(suppressed_when_typing(ShortcutAction::VerseDown));
+        assert!(suppressed_when_typing(ShortcutAction::PreviousChapter));
+        assert!(suppressed_when_typing(ShortcutAction::NextChapter));
         assert!(!suppressed_when_typing(ShortcutAction::OpenNavigation));
         assert!(!suppressed_when_typing(ShortcutAction::FocusSearch));
+        assert!(!suppressed_when_typing(ShortcutAction::ToggleFullscreen));
     }
 }
