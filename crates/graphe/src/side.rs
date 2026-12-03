@@ -935,11 +935,15 @@ impl GrapheApp {
                             .filter(|l| !l.is_empty())
                         {
                             let lexeme = graphe_domain::bidi::display_text(lexeme);
-                            ui.label(
-                                egui::RichText::new(lexeme.as_ref())
-                                    .size(lexeme_font)
-                                    .color(paint::color(palette.ui_text)),
-                            );
+                            let mut rich = egui::RichText::new(lexeme.as_ref())
+                                .size(lexeme_font)
+                                .color(paint::color(palette.ui_text));
+                            if graphe_domain::bidi::contains_hebrew(lexeme.as_ref()) {
+                                if let Some(family) = paint::hebrew_family(ui.ctx()) {
+                                    rich = rich.family(family);
+                                }
+                            }
+                            ui.label(rich);
                             ui.add_space(2.0);
                         }
 
@@ -977,12 +981,16 @@ impl GrapheApp {
                             .filter(|s| !s.is_empty())
                         {
                             let short_def = graphe_domain::bidi::display_text(short_def);
-                            ui.label(
-                                egui::RichText::new(short_def.as_ref())
-                                    .size(dict_font)
-                                    .strong()
-                                    .color(paint::color(palette.ui_text)),
-                            );
+                            let mut rich = egui::RichText::new(short_def.as_ref())
+                                .size(dict_font)
+                                .strong()
+                                .color(paint::color(palette.ui_text));
+                            if graphe_domain::bidi::contains_hebrew(short_def.as_ref()) {
+                                if let Some(family) = paint::hebrew_family(ui.ctx()) {
+                                    rich = rich.family(family);
+                                }
+                            }
+                            ui.label(rich);
                             ui.add_space(6.0);
                         }
 
@@ -1706,8 +1714,9 @@ fn morph_line(ui: &mut egui::Ui, label: &str, value: &str, palette: &UiPalette) 
         ..Default::default()
     };
     job.append(&format!("{label}:"), 0.0, label_fmt);
-    let value = graphe_domain::bidi::display_text(value);
-    job.append(value.as_ref(), 6.0, value_fmt);
+    let hebrew = paint::hebrew_family(ui.ctx());
+    let mut chars = 0usize;
+    paint::append_bidi_runs(&mut job, &mut chars, value, 6.0, value_fmt, hebrew.as_ref());
     ui.label(job);
 }
 

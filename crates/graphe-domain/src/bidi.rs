@@ -17,6 +17,85 @@ pub fn display_text(text: &str) -> Cow<'_, str> {
     Cow::Borrowed(text)
 }
 
+/// True when `text` contains any Hebrew letter, mark, or presentation form.
+pub fn contains_hebrew(text: &str) -> bool {
+    text.chars().any(is_hebrew_char)
+}
+
+/// Split `text` into contiguous `(slice, is_hebrew)` runs so Hebrew phrases
+/// can use a dedicated Hebrew font while keeping multi-word RTL runs intact.
+pub fn split_script_runs(text: &str) -> Vec<(&str, bool)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if !contains_hebrew(text) {
+        return vec![(text, false)];
+    }
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    let mut in_hebrew = false;
+    let mut idx = 0usize;
+    let bytes = text.as_bytes();
+    while idx < text.len() {
+        let ch = text[idx..].chars().next().expect("valid char boundary");
+        let ch_len = ch.len_utf8();
+        if is_hebrew_char(ch) {
+            if !in_hebrew && idx > start {
+                runs.push((&text[start..idx], false));
+                start = idx;
+            }
+            in_hebrew = true;
+            idx += ch_len;
+        } else if in_hebrew && is_hebrew_connector(ch) {
+            // Keep spaces/punctuation between Hebrew words inside the same RTL run.
+            let mut lookahead = idx + ch_len;
+            let mut followed_by_hebrew = false;
+            while lookahead < text.len() {
+                let next = text[lookahead..]
+                    .chars()
+                    .next()
+                    .expect("valid char boundary");
+                if is_hebrew_char(next) {
+                    followed_by_hebrew = true;
+                    break;
+                }
+                if !is_hebrew_connector(next) {
+                    break;
+                }
+                lookahead += next.len_utf8();
+            }
+            if followed_by_hebrew {
+                idx = lookahead;
+            } else {
+                runs.push((&text[start..idx], true));
+                start = idx;
+                in_hebrew = false;
+                idx += ch_len;
+            }
+        } else {
+            if in_hebrew && idx > start {
+                runs.push((&text[start..idx], true));
+                start = idx;
+            }
+            in_hebrew = false;
+            idx += ch_len;
+        }
+    }
+    let _ = bytes;
+    if start < text.len() {
+        runs.push((&text[start..], in_hebrew));
+    }
+    runs
+}
+
+fn is_hebrew_char(ch: char) -> bool {
+    matches!(ch, '\u{0590}'..='\u{05FF}' | '\u{FB1D}'..='\u{FB4F}')
+}
+
+fn is_hebrew_connector(ch: char) -> bool {
+    ch == ' ' || ch == '\u{05BE}' || ch == '\u{05C3}' || matches!(ch, ',' | '.' | ';' | ':' | '-')
+}
+
 fn is_rtl_punctuation(ch: char) -> bool {
     matches!(
         ch,
@@ -85,5 +164,18 @@ mod tests {
         let shown = display_text(text);
         assert_eq!(shown.as_ref(), text);
         assert!(shown.contains('־'), "Hebrew run preserves maqaf: {shown}");
+    }
+
+    #[test]
+    fn splits_mixed_latin_and_hebrew_while_keeping_hebrew_phrases_together() {
+        let runs = super::split_script_runs("H0430 בְּרֵאשִׁית בָּרָא ’elohiym");
+        assert_eq!(
+            runs,
+            vec![
+                ("H0430 ", false),
+                ("בְּרֵאשִׁית בָּרָא", true),
+                (" ’elohiym", false),
+            ]
+        );
     }
 }

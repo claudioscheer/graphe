@@ -2611,8 +2611,9 @@ fn push_chars(
     chars: &mut usize,
     text: &str,
     format: egui::TextFormat,
+    hebrew: Option<&egui::FontFamily>,
 ) {
-    push_chars_leading(job, chars, text, 0.0, format);
+    crate::paint::append_bidi_runs(job, chars, text, 0.0, format, hebrew);
 }
 
 fn push_chars_leading(
@@ -2621,13 +2622,9 @@ fn push_chars_leading(
     text: &str,
     leading: f32,
     format: egui::TextFormat,
+    hebrew: Option<&egui::FontFamily>,
 ) {
-    if text.is_empty() {
-        return;
-    }
-    let shown = graphe_domain::bidi::display_text(text);
-    *chars += shown.chars().count();
-    job.append(shown.as_ref(), leading, format);
+    crate::paint::append_bidi_runs(job, chars, text, leading, format, hebrew);
 }
 
 fn verse_layout_key(spans: &[VerseSpan], text_width: f32, font: f32, palette: &UiPalette) -> u64 {
@@ -2701,18 +2698,31 @@ fn verse_layout(
     let mut strong_fmt = text_format(font * 0.5, paint::color(palette.ui_text_subtle));
     strong_fmt.valign = egui::Align::TOP;
     let note_fmt = text_format(font * 0.72, paint::color(palette.ui_text_muted));
+    let hebrew = crate::paint::hebrew_family(ui.ctx());
     for (index, span) in spans.iter().enumerate() {
         match span {
             VerseSpan::Text(text) => {
-                push_chars(&mut job, &mut chars, text, body.clone());
+                push_chars(&mut job, &mut chars, text, body.clone(), hebrew.as_ref());
                 if needs_word_gap(span, spans.get(index + 1)) {
-                    push_chars(&mut job, &mut chars, " ", body.clone());
+                    push_chars(&mut job, &mut chars, " ", body.clone(), hebrew.as_ref());
                 }
             }
             VerseSpan::Jesus(text) => {
-                push_chars(&mut job, &mut chars, text, jesus_body.clone());
+                push_chars(
+                    &mut job,
+                    &mut chars,
+                    text,
+                    jesus_body.clone(),
+                    hebrew.as_ref(),
+                );
                 if needs_word_gap(span, spans.get(index + 1)) {
-                    push_chars(&mut job, &mut chars, " ", jesus_body.clone());
+                    push_chars(
+                        &mut job,
+                        &mut chars,
+                        " ",
+                        jesus_body.clone(),
+                        hebrew.as_ref(),
+                    );
                 }
             }
             VerseSpan::Strong {
@@ -2735,7 +2745,7 @@ fn verse_layout(
                 });
                 if gap_after_strong(spans.get(index + 1)) {
                     // A little more than one word space, on the right of the number.
-                    push_chars_leading(&mut job, &mut chars, " ", 3.0, body.clone());
+                    push_chars_leading(&mut job, &mut chars, " ", 3.0, body.clone(), None);
                 }
             }
             VerseSpan::Annotation {
@@ -2763,11 +2773,18 @@ fn verse_layout(
                         &mut chars,
                         &format!(" {}", notes.join(" · ")),
                         note_fmt.clone(),
+                        hebrew.as_ref(),
                     );
                 }
             }
             VerseSpan::Footnote(note) => {
-                push_chars(&mut job, &mut chars, &format!(" {note}"), note_fmt.clone());
+                push_chars(
+                    &mut job,
+                    &mut chars,
+                    &format!(" {note}"),
+                    note_fmt.clone(),
+                    hebrew.as_ref(),
+                );
             }
         }
     }
@@ -2834,31 +2851,36 @@ pub(crate) fn commentary_layout(
     heading.extra_letter_spacing = 0.2;
     let bold_family = egui::FontFamily::Name(crate::paint::BOLD_FAMILY.into());
     let bold_faces = crate::paint::has_bold_family(ui.ctx());
+    let hebrew = crate::paint::hebrew_family(ui.ctx());
     for piece in pieces {
         match piece {
-            CommentaryPiece::Break => push_chars(&mut job, &mut chars, "\n", body.clone()),
+            CommentaryPiece::Break => push_chars(&mut job, &mut chars, "\n", body.clone(), None),
             CommentaryPiece::ParagraphBreak => {
-                push_chars(&mut job, &mut chars, "\n", body.clone());
+                push_chars(&mut job, &mut chars, "\n", body.clone(), None);
                 push_chars(
                     &mut job,
                     &mut chars,
                     "\n",
                     text_format((font * 0.45).max(6.0), text_color),
+                    None,
                 );
             }
             CommentaryPiece::HeadingBreak => {
-                push_chars(&mut job, &mut chars, "\n", body.clone());
+                push_chars(&mut job, &mut chars, "\n", body.clone(), None);
                 push_chars(
                     &mut job,
                     &mut chars,
                     "\n",
                     text_format((font * 0.65).max(8.0), text_color),
+                    None,
                 );
             }
             CommentaryPiece::Heading(text) => {
-                push_chars(&mut job, &mut chars, text, heading.clone())
+                push_chars(&mut job, &mut chars, text, heading.clone(), hebrew.as_ref())
             }
-            CommentaryPiece::Text(text) => push_chars(&mut job, &mut chars, text, body.clone()),
+            CommentaryPiece::Text(text) => {
+                push_chars(&mut job, &mut chars, text, body.clone(), hebrew.as_ref())
+            }
             CommentaryPiece::Rich {
                 text,
                 italic,
@@ -2873,7 +2895,7 @@ pub(crate) fn commentary_layout(
                 if *bold && bold_faces {
                     format.font_id.family = bold_family.clone();
                 }
-                push_chars(&mut job, &mut chars, text, format);
+                push_chars(&mut job, &mut chars, text, format, hebrew.as_ref());
             }
             CommentaryPiece::Link {
                 label,
@@ -2882,7 +2904,7 @@ pub(crate) fn commentary_layout(
                 verse,
             } => {
                 let start = chars;
-                push_chars(&mut job, &mut chars, label, link_fmt.clone());
+                push_chars(&mut job, &mut chars, label, link_fmt.clone(), hebrew.as_ref());
                 links.push(LinkHit {
                     start,
                     end: chars,
