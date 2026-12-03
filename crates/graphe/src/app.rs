@@ -653,6 +653,8 @@ impl GrapheApp {
                     egui::Key::Tab => "Tab",
                     egui::Key::ArrowUp => "ArrowUp",
                     egui::Key::ArrowDown => "ArrowDown",
+                    egui::Key::ArrowLeft => "ArrowLeft",
+                    egui::Key::ArrowRight => "ArrowRight",
                     egui::Key::F => "F",
                     egui::Key::H => "H",
                     egui::Key::V => "V",
@@ -693,6 +695,18 @@ impl GrapheApp {
                 self.loaded_key.clear();
                 self.sync_active_chapter();
                 self.note_workspaces();
+            }
+            Some(ShortcutAction::PreviousChapter) => {
+                if self.nav.is_none() && self.picker.is_none() && self.renaming.is_none() {
+                    let pane_id = self.session.active_pane_id.clone();
+                    self.go_chapter(&pane_id, -1);
+                }
+            }
+            Some(ShortcutAction::NextChapter) => {
+                if self.nav.is_none() && self.picker.is_none() && self.renaming.is_none() {
+                    let pane_id = self.session.active_pane_id.clone();
+                    self.go_chapter(&pane_id, 1);
+                }
             }
             Some(ShortcutAction::ToggleFullscreen) => {
                 let current = ctx
