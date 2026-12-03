@@ -1088,6 +1088,36 @@ fn click_mark(harness: &mut egui_kittest::Harness<'_, GrapheApp>, key: &str) {
 }
 
 #[test]
+fn left_and_right_arrows_step_chapters_across_books() {
+    let mut harness = workbench(1180.0, 760.0);
+    harness.state_mut().session.navigate(10, 1, Some(1));
+    harness.run();
+
+    harness.key_press(egui::Key::ArrowRight);
+    harness.run();
+    let pane = harness.state().session.panes.get("pane-1").unwrap();
+    assert_eq!((pane.book_number, pane.chapter), (10, 2));
+
+    harness.key_press(egui::Key::ArrowLeft);
+    harness.run();
+    let pane = harness.state().session.panes.get("pane-1").unwrap();
+    assert_eq!((pane.book_number, pane.chapter), (10, 1));
+
+    harness.state_mut().session.navigate(10, 50, Some(1));
+    harness.run();
+
+    harness.key_press(egui::Key::ArrowRight);
+    harness.run();
+    let pane = harness.state().session.panes.get("pane-1").unwrap();
+    assert_eq!((pane.book_number, pane.chapter), (20, 1));
+
+    harness.key_press(egui::Key::ArrowLeft);
+    harness.run();
+    let pane = harness.state().session.panes.get("pane-1").unwrap();
+    assert_eq!((pane.book_number, pane.chapter), (10, 50));
+}
+
+#[test]
 fn f11_toggles_fullscreen_in_workbench() {
     let mut harness = workbench(1180.0, 760.0);
     assert!(!harness.state().fullscreen);

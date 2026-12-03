@@ -1239,7 +1239,7 @@ impl GrapheApp {
         }
     }
 
-    fn go_chapter(&mut self, pane_id: &str, delta: i64) {
+    pub(crate) fn go_chapter(&mut self, pane_id: &str, delta: i64) {
         let target = self.session.bible_target(pane_id);
         let spans = self.chapter_spans(&target);
         let current = self

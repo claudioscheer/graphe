@@ -976,6 +976,8 @@ impl Session {
             ShortcutAction::NextPane => self.activate_next_pane(),
             ShortcutAction::ToggleTranslationPicker
             | ShortcutAction::CycleFavoriteTranslations
+            | ShortcutAction::PreviousChapter
+            | ShortcutAction::NextChapter
             | ShortcutAction::ToggleFullscreen => {}
         }
         Some(action)
