@@ -1,82 +1,99 @@
-//! Visual order for scripts egui draws left to right.
+//! Visual order for scripts egui draws.
 //!
-//! Hebrew and Arabic stay in the string as grapheme clusters, then each
-//! right-to-left run is reversed so a left-to-right painter shows the word
-//! the way it is read.
+//! `egui` (via `epaint` / `harfrust`) shapes and reorders right-to-left runs
+//! natively, so Hebrew and Arabic text must stay in logical order. Isolated
+//! Hebrew punctuation in otherwise LTR text is still normalized so stray marks
+//! do not trigger unexpected BiDi reordering.
 
 use std::borrow::Cow;
 
-/// Leave Latin, Greek, and digits alone. Reverse Hebrew and Arabic runs.
+/// Keep RTL text in logical order for egui's native BiDi/shaping, while
+/// normalizing isolated Hebrew punctuation in non-RTL text.
 pub fn display_text(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(is_rtl_letter) {
-        if text.chars().any(is_rtl_punctuation) {
-            let replaced: String = text.chars().map(normalize_rtl_punctuation).collect();
-            return Cow::Owned(replaced);
-        }
-        return Cow::Borrowed(text);
+    if !text.chars().any(is_rtl_letter) && text.chars().any(is_rtl_punctuation) {
+        let replaced: String = text.chars().map(normalize_rtl_punctuation).collect();
+        return Cow::Owned(replaced);
     }
-    let clusters = clusters(text);
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < clusters.len() {
-        if cluster_has(&clusters[index], is_rtl_letter) {
-            let start = index;
-            index += 1;
-            while index < clusters.len() && !cluster_has(&clusters[index], is_ltr_letter) {
-                if cluster_has(&clusters[index], is_rtl_letter) {
-                    index += 1;
-                    continue;
-                }
-                let mut ahead = index;
-                while ahead < clusters.len()
-                    && !cluster_has(&clusters[ahead], is_rtl_letter)
-                    && !cluster_has(&clusters[ahead], is_ltr_letter)
-                {
-                    ahead += 1;
-                }
-                if ahead < clusters.len() && cluster_has(&clusters[ahead], is_rtl_letter) {
-                    index = ahead + 1;
-                } else {
+    Cow::Borrowed(text)
+}
+
+/// True when `text` contains any Hebrew letter, mark, or presentation form.
+pub fn contains_hebrew(text: &str) -> bool {
+    text.chars().any(is_hebrew_char)
+}
+
+/// Split `text` into contiguous `(slice, is_hebrew)` runs so Hebrew phrases
+/// can use a dedicated Hebrew font while keeping multi-word RTL runs intact.
+pub fn split_script_runs(text: &str) -> Vec<(&str, bool)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if !contains_hebrew(text) {
+        return vec![(text, false)];
+    }
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    let mut in_hebrew = false;
+    let mut idx = 0usize;
+    let bytes = text.as_bytes();
+    while idx < text.len() {
+        let ch = text[idx..].chars().next().expect("valid char boundary");
+        let ch_len = ch.len_utf8();
+        if is_hebrew_char(ch) {
+            if !in_hebrew && idx > start {
+                runs.push((&text[start..idx], false));
+                start = idx;
+            }
+            in_hebrew = true;
+            idx += ch_len;
+        } else if in_hebrew && is_hebrew_connector(ch) {
+            // Keep spaces/punctuation between Hebrew words inside the same RTL run.
+            let mut lookahead = idx + ch_len;
+            let mut followed_by_hebrew = false;
+            while lookahead < text.len() {
+                let next = text[lookahead..]
+                    .chars()
+                    .next()
+                    .expect("valid char boundary");
+                if is_hebrew_char(next) {
+                    followed_by_hebrew = true;
                     break;
                 }
+                if !is_hebrew_connector(next) {
+                    break;
+                }
+                lookahead += next.len_utf8();
             }
-            for cluster in clusters[start..index].iter().rev() {
-                out.push_str(cluster);
+            if followed_by_hebrew {
+                idx = lookahead;
+            } else {
+                runs.push((&text[start..idx], true));
+                start = idx;
+                in_hebrew = false;
+                idx += ch_len;
             }
         } else {
-            let cluster = clusters[index];
-            if cluster.chars().any(is_rtl_punctuation) {
-                for ch in cluster.chars() {
-                    out.push(normalize_rtl_punctuation(ch));
-                }
-            } else {
-                out.push_str(cluster);
+            if in_hebrew && idx > start {
+                runs.push((&text[start..idx], true));
+                start = idx;
             }
-            index += 1;
+            in_hebrew = false;
+            idx += ch_len;
         }
     }
-    Cow::Owned(out)
-}
-
-fn clusters(text: &str) -> Vec<&str> {
-    let mut clusters = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let mut end = 0;
-        for (offset, ch) in rest.char_indices() {
-            if offset > 0 && !is_combining(ch) {
-                break;
-            }
-            end = offset + ch.len_utf8();
-        }
-        clusters.push(&rest[..end]);
-        rest = &rest[end..];
+    let _ = bytes;
+    if start < text.len() {
+        runs.push((&text[start..], in_hebrew));
     }
-    clusters
+    runs
 }
 
-fn cluster_has(cluster: &str, test: fn(char) -> bool) -> bool {
-    cluster.chars().any(test)
+fn is_hebrew_char(ch: char) -> bool {
+    matches!(ch, '\u{0590}'..='\u{05FF}' | '\u{FB1D}'..='\u{FB4F}')
+}
+
+fn is_hebrew_connector(ch: char) -> bool {
+    ch == ' ' || ch == '\u{05BE}' || ch == '\u{05C3}' || matches!(ch, ',' | '.' | ';' | ':' | '-')
 }
 
 fn is_rtl_punctuation(ch: char) -> bool {
@@ -113,37 +130,6 @@ fn is_rtl_letter(ch: char) -> bool {
             | '\u{FB1D}'..='\u{FB4F}'
             | '\u{FB50}'..='\u{FDFF}'
             | '\u{FE70}'..='\u{FEFF}'
-    ) && !is_combining(ch)
-}
-
-fn is_ltr_letter(ch: char) -> bool {
-    ch.is_ascii_alphanumeric()
-        || matches!(
-            ch,
-            '\u{00C0}'..='\u{024F}'
-                | '\u{0370}'..='\u{03FF}'
-                | '\u{0400}'..='\u{04FF}'
-                | '\u{1F00}'..='\u{1FFF}'
-        )
-}
-
-fn is_combining(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0300}'..='\u{036F}'
-            | '\u{0591}'..='\u{05BD}'
-            | '\u{05BF}'
-            | '\u{05C1}'..='\u{05C2}'
-            | '\u{05C4}'..='\u{05C5}'
-            | '\u{05C7}'
-            | '\u{0610}'..='\u{061A}'
-            | '\u{064B}'..='\u{065F}'
-            | '\u{0670}'
-            | '\u{06D6}'..='\u{06ED}'
-            | '\u{1AB0}'..='\u{1AFF}'
-            | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{20D0}'..='\u{20FF}'
-            | '\u{FE20}'..='\u{FE2F}'
     )
 }
 
@@ -152,29 +138,16 @@ mod tests {
     use super::display_text;
 
     #[test]
-    fn hebrew_points_stay_on_their_letters_and_the_word_reads_from_the_right() {
-        let shown = display_text("אֱלֹהִים");
-        assert!(
-            shown.starts_with('ם'),
-            "the word starts on the right: {shown}"
-        );
-        assert!(
-            shown.ends_with("אֱ"),
-            "the first letter keeps its vowel: {shown}"
-        );
-        let mem = shown.find('ם').expect("final mem");
-        let alef = shown.find('א').expect("alef");
-        assert!(mem < alef);
+    fn hebrew_stays_in_logical_order_with_points_on_their_letters() {
+        let word = "אֱלֹהִים";
+        let shown = display_text(word);
+        assert_eq!(shown.as_ref(), word);
     }
 
     #[test]
-    fn latin_around_a_hebrew_word_stays_in_place() {
-        let shown = display_text("H430 אֱלֹהִים plural");
-        assert!(shown.starts_with("H430 "));
-        assert!(shown.ends_with(" plural"));
-        let mem = shown.find('ם').expect("final mem");
-        let alef = shown.find('א').expect("alef");
-        assert!(mem < alef);
+    fn latin_around_a_hebrew_word_stays_in_logical_order() {
+        let text = "H430 אֱלֹהִים plural";
+        assert_eq!(display_text(text).as_ref(), text);
         assert_eq!(display_text("elohim").as_ref(), "elohim");
     }
 
@@ -186,11 +159,23 @@ mod tests {
     }
 
     #[test]
-    fn hebrew_phrase_preserves_maqaf_in_rtl_run() {
+    fn hebrew_phrase_preserves_maqaf_in_logical_order() {
         let text = "אֵת־הַשָּׁמַיִם";
         let shown = display_text(text);
+        assert_eq!(shown.as_ref(), text);
         assert!(shown.contains('־'), "Hebrew run preserves maqaf: {shown}");
-        // In visual order for LTR renderer, the second word appears first
-        assert!(shown.starts_with("םיִמַשָּׁהַ־"));
+    }
+
+    #[test]
+    fn splits_mixed_latin_and_hebrew_while_keeping_hebrew_phrases_together() {
+        let runs = super::split_script_runs("H0430 בְּרֵאשִׁית בָּרָא ’elohiym");
+        assert_eq!(
+            runs,
+            vec![
+                ("H0430 ", false),
+                ("בְּרֵאשִׁית בָּרָא", true),
+                (" ’elohiym", false),
+            ]
+        );
     }
 }

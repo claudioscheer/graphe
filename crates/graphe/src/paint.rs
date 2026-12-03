@@ -58,6 +58,7 @@ pub(crate) fn apply(ctx: &egui::Context, dark: bool, font: f32) {
 /// commentary emphasis. egui picks a font by family alone, so bold text needs
 /// its own family instead of a flag on the text format.
 pub(crate) const BOLD_FAMILY: &str = "graphe-bold";
+pub(crate) const HEBREW_FAMILY: &str = "graphe-hebrew";
 
 /// Test contexts built straight from [`egui::Context::default`] skip
 /// [`install_fonts`], so bold runs keep the regular weight rather than
@@ -69,6 +70,53 @@ pub(crate) fn has_bold_family(ctx: &egui::Context) -> bool {
             .families
             .contains_key(&egui::FontFamily::Name(BOLD_FAMILY.into()))
     })
+}
+
+pub(crate) fn has_hebrew_family(ctx: &egui::Context) -> bool {
+    ctx.fonts(|fonts| {
+        fonts
+            .definitions()
+            .families
+            .contains_key(&egui::FontFamily::Name(HEBREW_FAMILY.into()))
+    })
+}
+
+pub(crate) fn hebrew_family(ctx: &egui::Context) -> Option<egui::FontFamily> {
+    has_hebrew_family(ctx).then(|| egui::FontFamily::Name(HEBREW_FAMILY.into()))
+}
+
+pub(crate) fn append_bidi_runs(
+    job: &mut egui::text::LayoutJob,
+    chars: &mut usize,
+    text: &str,
+    leading: f32,
+    format: egui::TextFormat,
+    hebrew_family: Option<&egui::FontFamily>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let shown = graphe_domain::bidi::display_text(text);
+    let shown = shown.as_ref();
+    if let Some(family) = hebrew_family.filter(|_| graphe_domain::bidi::contains_hebrew(shown)) {
+        let mut first = true;
+        for (run, is_hebrew) in graphe_domain::bidi::split_script_runs(shown) {
+            if run.is_empty() {
+                continue;
+            }
+            let mut run_fmt = format.clone();
+            if is_hebrew {
+                run_fmt.font_id.family = family.clone();
+                run_fmt.extra_letter_spacing = 0.0;
+            }
+            *chars += run.chars().count();
+            job.append(run, if first { leading } else { 0.0 }, run_fmt);
+            first = false;
+        }
+    } else {
+        *chars += shown.chars().count();
+        job.append(shown, leading, format);
+    }
 }
 
 /// Ubuntu-Light has no Hebrew, so dictionary lemmas draw as empty boxes.
@@ -86,6 +134,12 @@ pub(crate) fn install_fonts(ctx: &egui::Context) {
         "DejaVuSans-Bold".to_owned(),
         std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
             "../../../assets/fonts/DejaVuSans-Bold.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "FrankRuhlLibre".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../../assets/fonts/FrankRuhlLibre.ttf"
         ))),
     );
     if let Some(bytes) = system_ui_font() {
@@ -134,6 +188,18 @@ pub(crate) fn install_fonts(ctx: &egui::Context) {
     fonts.families.insert(
         egui::FontFamily::Name(BOLD_FAMILY.to_owned().into()),
         ordered_bold,
+    );
+    let mut ordered_hebrew = vec!["FrankRuhlLibre".to_owned()];
+    if let Some(list) = fonts.families.get(&egui::FontFamily::Proportional) {
+        for name in list {
+            if !ordered_hebrew.contains(name) {
+                ordered_hebrew.push(name.clone());
+            }
+        }
+    }
+    fonts.families.insert(
+        egui::FontFamily::Name(HEBREW_FAMILY.to_owned().into()),
+        ordered_hebrew,
     );
     ctx.set_fonts(fonts);
 }
@@ -1480,6 +1546,7 @@ fn dict_galley(
     job.break_on_newline = true;
     let bold_family = egui::FontFamily::Name(BOLD_FAMILY.into());
     let bold_faces = has_bold_family(ui.ctx());
+    let hebrew = hebrew_family(ui.ctx());
     let mut chars = 0usize;
     let mut hits = Vec::new();
     for span in &block.spans {
@@ -1506,12 +1573,17 @@ fn dict_galley(
             format.font_id.family = bold_family.clone();
         }
         let start = chars;
-        let shown = graphe_domain::bidi::display_text(&span.text);
-        if shown.is_empty() {
+        append_bidi_runs(
+            &mut job,
+            &mut chars,
+            &span.text,
+            0.0,
+            format,
+            hebrew.as_ref(),
+        );
+        if chars == start {
             continue;
         }
-        chars += shown.chars().count();
-        job.append(shown.as_ref(), 0.0, format);
         if let Some(action) = &span.action {
             hits.push((start, chars, action.clone()));
         }
@@ -1922,5 +1994,23 @@ mod tests {
         use graphe_domain::commentary_html::BreakKind;
         assert!(dict_block_gap(false, false, 0, BreakKind::Line) < dict_block_gap(false, false, 0, BreakKind::Paragraph));
         assert!(dict_block_gap(false, false, 0, BreakKind::Paragraph) < dict_block_gap(false, false, 0, BreakKind::Heading));
+    }
+
+    #[test]
+    fn install_fonts_registers_frank_ruhl_libre_for_hebrew_runs() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let _ = ctx.run_test_ui(egui::RawInput::default(), |ctx| {
+            assert!(has_hebrew_family(ctx));
+            ctx.fonts(|fonts| {
+                let defs = fonts.definitions();
+                let list = defs
+                    .families
+                    .get(&egui::FontFamily::Name(HEBREW_FAMILY.into()))
+                    .expect("hebrew font family");
+                assert_eq!(list.first().map(String::as_str), Some("FrankRuhlLibre"));
+                assert!(defs.font_data.contains_key("FrankRuhlLibre"));
+            });
+        });
     }
 }
