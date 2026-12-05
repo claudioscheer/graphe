@@ -1208,3 +1208,199 @@ fn f11_toggles_fullscreen_in_workbench() {
     harness.run();
     assert!(!harness.state().fullscreen);
 }
+
+#[test]
+fn hebrew_with_strongs_renders_rtl_and_clicks_strongs_in_workbench() {
+    let dir = std::env::temp_dir().join(format!("graphe-hebrew-strongs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let bible_path = dir.join("tanakh-strongs.SQLite3");
+    let bible_sql = "CREATE TABLE verses (book_number INTEGER, chapter INTEGER, verse INTEGER, text TEXT);
+INSERT INTO verses VALUES (10, 1, 1, 'בְּרֵאשִׁ֖ית<S>7225</S> בָּרָ֣א<S>1254</S> אֱלֹהִ֑ים<S>430</S> אֵ֥ת<S>853</S> הַשָּׁמַ֖יִם<S>8064</S> וְאֵ֥ת<S>853</S> הָאָֽרֶץ׃<S>776</S>');
+INSERT INTO verses VALUES (10, 1, 2, 'וְהָאָ֗רֶץ<S>776</S> הָיְתָ֥ה<S>1961</S> תֹ֙הוּ֙<S>8414</S> וָבֹ֔הוּ<S>922</S> וְחֹ֖שֶׁךְ<S>2822</S> עַל־<S>5921</S> פְּנֵ֣י<S>6440</S> תְה֑וֹם<S>8415</S> וְר֣וּחַ<S>7307</S> אֱלֹהִ֔ים<S>430</S> מְרַחֶ֖פֶת<S>7363</S> עַל־<S>5921</S> פְּנֵ֥י<S>6440</S> הַמָּֽיִם׃<S>4325</S>');
+INSERT INTO verses VALUES (10, 1, 3, 'וַיֹּ֥אמֶר<S>559</S> אֱלֹהִ֖ים<S>430</S> יְהִ֣י<S>1961</S> א֑וֹר<S>216</S> וַֽיְהִי־<S>1961</S> אֽוֹר׃<S>216</S>');";
+    graphe_store::sqlite::init_module_sql(&bible_path, bible_sql).unwrap();
+
+    let dict_path = dir.join("strongs.dictionary.SQLite3");
+    let dict_sql = "CREATE TABLE dictionary (topic TEXT, definition TEXT);
+INSERT INTO dictionary VALUES ('H7225', 'beginning, chief');
+INSERT INTO dictionary VALUES ('H1254', 'to create, shape');
+INSERT INTO dictionary VALUES ('H4325', 'water, waters');";
+    graphe_store::sqlite::init_module_sql(&dict_path, dict_sql).unwrap();
+
+    i18n::set_lang("en");
+    let mut app = bare(Session::new());
+    app.session.sidebar_collapsed = true;
+    app.session.show_strongs = true;
+    app.session.font_size = 20.0;
+    app.modules.push(graphe_store::catalog::InstalledModule {
+        id: "Tanakh+S".into(),
+        name: "Tanakh with Niqqud, T'amim and Strong's".into(),
+        kind: "bible".into(),
+        path: bible_path,
+        short_title: Some("Tanakh+S".into()),
+        description: None,
+    });
+    app.modules.push(graphe_store::catalog::InstalledModule {
+        id: "Strongs".into(),
+        name: "Strongs".into(),
+        kind: "dictionary".into(),
+        path: dict_path,
+        short_title: Some("Strongs".into()),
+        description: None,
+    });
+    app.session.panes.get_mut("pane-1").unwrap().module_id = Some("Tanakh+S".into());
+    app.session.dict_module_id = Some("Strongs".into());
+    app.session.strongs_dicts = vec!["Strongs".into()];
+    app.session.navigate(10, 1, Some(1));
+    app.sync_active_chapter();
+
+    let mut fonts_ready = false;
+    let mut harness = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(960.0, 560.0))
+        .with_max_steps(16)
+        .with_accessibility_check(false)
+        .build_ui_state(
+            move |ui, app: &mut GrapheApp| {
+                if !fonts_ready {
+                    paint::install_fonts(ui.ctx());
+                    paint::apply(ui.ctx(), app.session.dark, app.session.font_size);
+                    fonts_ready = true;
+                }
+                app.show_workbench(ui);
+            },
+            app,
+        );
+    harness.run();
+    harness.state_mut().reading.drop_shaped();
+    harness.run();
+
+    let image = render_locked(&mut harness).expect("wgpu render");
+    assert_eq!((image.width(), image.height()), (960, 560));
+    assert!(image.as_raw().iter().any(|channel| *channel > 0));
+
+    // Clicking empty left margin on verse 1 must select verse 1 without triggering a Strong's lookup.
+    let marks = harness.ctx.data(|data| {
+        data.get_temp::<Vec<(String, [f32; 4])>>(egui::Id::unique("pane-layout-marks"))
+            .unwrap_or_default()
+    });
+    let v1 = marks
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "verse:pane-1:1")
+        .map(|(_, rect)| *rect)
+        .expect("verse 1 layout mark");
+    let v2 = marks
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "verse:pane-1:2")
+        .map(|(_, rect)| *rect)
+        .expect("verse 2 layout mark");
+    assert!(
+        v2[3] > v1[3] + 10.0,
+        "verse 2 must wrap to multiple lines: v1={v1:?} v2={v2:?}"
+    );
+
+    let left_empty = egui::pos2(v1[0] + 60.0, v1[1] + v1[3] * 0.5);
+    harness.event(egui::Event::PointerMoved(left_empty));
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos: left_empty,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::default(),
+    });
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos: left_empty,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::default(),
+    });
+    harness.run();
+    assert!(
+        harness.state().session.dict_query.is_empty(),
+        "empty left margin must not trigger Strong's lookup, got {:?}",
+        harness.state().session.dict_query
+    );
+
+    // Clicking H1254 in verse 1 looks up H1254 in the dictionary via strong_at.
+    let v1_rect = egui::Rect::from_min_size(egui::pos2(v1[0], v1[1]), egui::vec2(v1[2], v1[3]));
+    let h1254_pos = harness
+        .state()
+        .reading
+        .strong_click_pos(v1_rect, "H1254")
+        .expect("H1254 click position in verse 1");
+    harness.event(egui::Event::PointerMoved(h1254_pos));
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos: h1254_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::default(),
+    });
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos: h1254_pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::default(),
+    });
+    harness.run();
+    assert_eq!(harness.state().session.dict_query, "H1254");
+    assert!(
+        harness.state().session.dict_body.contains("to create"),
+        "expected H1254 definition, got {:?}",
+        harness.state().session.dict_body
+    );
+
+    // Clicking H4325 on the wrapped second line of verse 2 selects verse 2 and looks up H4325.
+    // Re-read the verse 2 mark because opening the dictionary sidebar narrowed the Bible pane.
+    let v2 = harness
+        .ctx
+        .data(|data| {
+            data.get_temp::<Vec<(String, [f32; 4])>>(egui::Id::unique("pane-layout-marks"))
+                .unwrap_or_default()
+        })
+        .into_iter()
+        .rev()
+        .find(|(key, _)| key == "verse:pane-1:2")
+        .map(|(_, rect)| rect)
+        .expect("verse 2 layout mark after sidebar open");
+    let v2_rect = egui::Rect::from_min_size(egui::pos2(v2[0], v2[1]), egui::vec2(v2[2], v2[3]));
+    let h4325_pos = harness
+        .state()
+        .reading
+        .strong_click_pos(v2_rect, "H4325")
+        .expect("H4325 click position on wrapped row of verse 2");
+    harness.event(egui::Event::PointerMoved(h4325_pos));
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos: h4325_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::default(),
+    });
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos: h4325_pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::default(),
+    });
+    harness.run();
+    assert_eq!(harness.state().session.selected_verses, vec![2]);
+    assert_eq!(harness.state().session.dict_query, "H4325");
+    assert!(
+        harness.state().session.dict_body.contains("water"),
+        "expected H4325 definition, got {:?}",
+        harness.state().session.dict_body
+    );
+    let copied = harness.state().session.copy_selection();
+    assert!(
+        copied.contains("וְהָאָ֗רֶץ"),
+        "copied verse text must preserve logical Hebrew text: {copied}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

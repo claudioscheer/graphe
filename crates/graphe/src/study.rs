@@ -876,7 +876,7 @@ impl GrapheApp {
                 paint::color(palette.ui_verse_num),
             );
         }
-        let origin = rect.left_top() + egui::vec2(VERSE_NUM_W, 4.0);
+        let origin = verse_galley_origin(rect, text_width, &layout);
         ui.painter().galley(
             origin,
             Arc::clone(&layout.galley),
@@ -1116,7 +1116,7 @@ impl GrapheApp {
             egui::FontId::proportional(font * 0.8),
             paint::color(palette.ui_verse_num),
         );
-        let origin = rect.left_top() + egui::vec2(VERSE_NUM_W, 4.0);
+        let origin = verse_galley_origin(rect, text_width, &layout);
         ui.painter().galley(
             origin,
             Arc::clone(&layout.galley),
@@ -1841,6 +1841,24 @@ impl ReadingCache {
         !self.verse_layouts.is_empty()
             || !self.commentary_windows.is_empty()
             || !self.commentary_galleys.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn strong_click_pos(&self, row_rect: egui::Rect, display: &str) -> Option<egui::Pos2> {
+        let text_width = (row_rect.width() - VERSE_NUM_W).max(32.0);
+        for layout in self.verse_layouts.values() {
+            if (layout.galley.rect.height() + 8.0 - row_rect.height()).abs() > 2.0 {
+                continue;
+            }
+            if let Some(hit) = layout.strongs.iter().find(|h| h.display == display) {
+                let origin = verse_galley_origin(row_rect, text_width, layout);
+                let rect = layout
+                    .galley
+                    .pos_from_cursor(egui::text::CCursor::new(hit.start));
+                return Some(origin + egui::vec2(rect.min.x + 6.0, rect.center().y));
+            }
+        }
+        None
     }
 
     pub(crate) fn cached_verse_text(&self, key: &str) -> Option<Vec<(i64, String)>> {
@@ -2678,6 +2696,486 @@ fn verse_layout_key(spans: &[VerseSpan], text_width: f32, font: f32, palette: &U
     hasher.finish()
 }
 
+const RTL_VERSE_PAD_RIGHT: f32 = 8.0;
+
+fn verse_galley_origin(rect: egui::Rect, text_width: f32, layout: &VerseLayout) -> egui::Pos2 {
+    if layout.galley.job.halign == egui::Align::RIGHT {
+        rect.left_top() + egui::vec2(VERSE_NUM_W + text_width - RTL_VERSE_PAD_RIGHT, 4.0)
+    } else {
+        rect.left_top() + egui::vec2(VERSE_NUM_W, 4.0)
+    }
+}
+
+#[derive(Clone)]
+struct RtlToken<M> {
+    text: String,
+    format: egui::TextFormat,
+    dir: graphe_domain::bidi::RunDir,
+    extra_gap: f32,
+    is_strong: bool,
+    width: f32,
+    glyphs: usize,
+    meta: Option<M>,
+}
+
+struct RtlCluster<M> {
+    gap_before: Option<RtlToken<M>>,
+    tokens: Vec<RtlToken<M>>,
+}
+
+#[derive(Clone)]
+struct StrongMeta {
+    display: String,
+    morph: Option<String>,
+    lemma: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LinkMeta {
+    book: i64,
+    chapter: i64,
+    verse: Option<i64>,
+}
+
+fn measure_section(ui: &egui::Ui, text: &str, format: egui::TextFormat) -> (f32, usize) {
+    if text.is_empty() {
+        return (0.0, 0);
+    }
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    job.break_on_newline = false;
+    job.round_output_to_gui = false;
+    job.append(text, 0.0, format);
+    let galley = ui.painter().layout_job(job);
+    let width = galley.rows.first().map_or(0.0, |row| row.size.x);
+    let glyphs = galley.rows.first().map_or(0, |row| row.glyphs.len());
+    (width, glyphs)
+}
+
+fn push_section(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    leading_space: f32,
+    format: egui::TextFormat,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let start = egui::epaint::text::ByteIndex(job.text.len());
+    job.text.push_str(text);
+    let end = egui::epaint::text::ByteIndex(job.text.len());
+    job.sections.push(egui::text::LayoutSection {
+        leading_space,
+        byte_range: start..end,
+        format,
+    });
+}
+
+fn make_rtl_token<M>(
+    ui: &egui::Ui,
+    text: String,
+    format: egui::TextFormat,
+    extra_gap: f32,
+    is_strong: bool,
+    meta: Option<M>,
+) -> RtlToken<M> {
+    let dir = graphe_domain::bidi::classify_run(&text);
+    let (width, glyphs) = measure_section(ui, &text, format.clone());
+    RtlToken {
+        text,
+        format,
+        dir,
+        extra_gap,
+        is_strong,
+        width,
+        glyphs,
+        meta,
+    }
+}
+
+fn make_rtl_space<M>(
+    ui: &egui::Ui,
+    mut format: egui::TextFormat,
+    extra_gap: f32,
+    meta: Option<M>,
+) -> RtlToken<M> {
+    format.extra_letter_spacing = 0.0;
+    make_rtl_token(ui, " ".into(), format, extra_gap, false, meta)
+}
+
+fn push_rtl_word_runs<M: Clone>(
+    ui: &egui::Ui,
+    out: &mut Vec<RtlToken<M>>,
+    word: &str,
+    format: &egui::TextFormat,
+    hebrew: Option<&egui::FontFamily>,
+    meta: Option<M>,
+) {
+    if word.is_empty() {
+        return;
+    }
+    if let Some(family) = hebrew.filter(|_| graphe_domain::bidi::contains_hebrew(word)) {
+        for (run, is_hebrew) in graphe_domain::bidi::split_script_runs(word) {
+            if run.is_empty() {
+                continue;
+            }
+            let mut run_fmt = format.clone();
+            if is_hebrew {
+                run_fmt.font_id.family = family.clone();
+                run_fmt.extra_letter_spacing = 0.0;
+            }
+            out.push(make_rtl_token(
+                ui,
+                run.to_string(),
+                run_fmt,
+                0.0,
+                false,
+                meta.clone(),
+            ));
+        }
+    } else {
+        out.push(make_rtl_token(
+            ui,
+            word.to_string(),
+            format.clone(),
+            0.0,
+            false,
+            meta,
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_rtl_text_clusters<M: Clone>(
+    ui: &egui::Ui,
+    clusters: &mut Vec<RtlCluster<M>>,
+    current: &mut Vec<RtlToken<M>>,
+    pending_gap: &mut Option<RtlToken<M>>,
+    text: &str,
+    format: &egui::TextFormat,
+    space_format: &egui::TextFormat,
+    hebrew: Option<&egui::FontFamily>,
+    meta: Option<M>,
+) {
+    let shown = graphe_domain::bidi::display_text(text);
+    let shown = shown.as_ref();
+    if shown.is_empty() {
+        return;
+    }
+    let mut seen_non_ws = false;
+    let mut chars = shown.char_indices().peekable();
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            while let Some(&(_, next_ch)) = chars.peek() {
+                if !next_ch.is_whitespace() {
+                    break;
+                }
+                chars.next();
+            }
+            let has_more_non_ws = chars.peek().is_some();
+            if !current.is_empty() {
+                clusters.push(RtlCluster {
+                    gap_before: pending_gap.take(),
+                    tokens: std::mem::take(current),
+                });
+            }
+            if !clusters.is_empty() && pending_gap.is_none() {
+                let internal = seen_non_ws && has_more_non_ws;
+                let (gap_fmt, gap_meta) = if internal && meta.is_some() {
+                    (format.clone(), meta.clone())
+                } else {
+                    (space_format.clone(), None)
+                };
+                *pending_gap = Some(make_rtl_space(ui, gap_fmt, 0.0, gap_meta));
+            }
+        } else {
+            seen_non_ws = true;
+            let mut end = shown.len();
+            while let Some(&(idx, next_ch)) = chars.peek() {
+                if next_ch.is_whitespace() {
+                    end = idx;
+                    break;
+                }
+                chars.next();
+            }
+            push_rtl_word_runs(ui, current, &shown[start..end], format, hebrew, meta.clone());
+        }
+    }
+}
+
+fn rtl_visual_line<M>(tokens: &[RtlToken<M>]) -> (Vec<usize>, Vec<f32>, f32) {
+    let dirs: Vec<_> = tokens.iter().map(|tok| tok.dir).collect();
+    let order = graphe_domain::bidi::rtl_visual_order(&dirs);
+    let mut leadings = Vec::with_capacity(order.len());
+    let mut width = 0.0f32;
+    for (vis_idx, &tok_idx) in order.iter().enumerate() {
+        let tok = &tokens[tok_idx];
+        let leading = if vis_idx == 0 {
+            0.0
+        } else if tok.extra_gap > 0.0 {
+            tok.extra_gap
+        } else {
+            let prev = &tokens[order[vis_idx - 1]];
+            if prev.is_strong && !tok.text.trim().is_empty() {
+                2.0
+            } else {
+                0.0
+            }
+        };
+        let extra = if vis_idx > 0 {
+            tok.format.extra_letter_spacing
+        } else {
+            0.0
+        };
+        leadings.push(leading);
+        width += leading + extra + tok.width;
+    }
+    (order, leadings, width)
+}
+
+fn wrap_rtl_clusters<M: Clone>(
+    clusters: Vec<RtlCluster<M>>,
+    max_width: f32,
+) -> Vec<Vec<RtlToken<M>>> {
+    let mut lines: Vec<Vec<RtlToken<M>>> = Vec::new();
+    let mut current: Vec<RtlToken<M>> = Vec::new();
+    for cluster in clusters {
+        if cluster.tokens.is_empty() {
+            continue;
+        }
+        if current.is_empty() {
+            current.extend(cluster.tokens);
+            continue;
+        }
+        let mut candidate = current.clone();
+        if let Some(gap) = &cluster.gap_before {
+            candidate.push(gap.clone());
+        }
+        candidate.extend(cluster.tokens.iter().cloned());
+        let (_, _, candidate_width) = rtl_visual_line(&candidate);
+        if candidate_width <= max_width {
+            current = candidate;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.extend(cluster.tokens);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn rtl_verse_layout(
+    ui: &egui::Ui,
+    spans: &[VerseSpan],
+    text_width: f32,
+    font: f32,
+    palette: &UiPalette,
+) -> VerseLayout {
+    let wrap_width = (text_width - RTL_VERSE_PAD_RIGHT).max(32.0);
+    let mut body = text_format(font, paint::color(palette.ui_text));
+    body.extra_letter_spacing = 0.45;
+    let mut jesus_body = text_format(font, paint::color(palette.ui_jesus_words));
+    jesus_body.extra_letter_spacing = 0.45;
+    let mut strong_fmt = text_format(font * 0.5, paint::color(palette.ui_text_subtle));
+    strong_fmt.valign = egui::Align::TOP;
+    let note_fmt = text_format(font * 0.72, paint::color(palette.ui_text_muted));
+    let space_fmt = text_format(font, paint::color(palette.ui_text));
+    let hebrew = crate::paint::hebrew_family(ui.ctx());
+
+    let mut clusters: Vec<RtlCluster<StrongMeta>> = Vec::new();
+    let mut current: Vec<RtlToken<StrongMeta>> = Vec::new();
+    let mut pending_gap: Option<RtlToken<StrongMeta>> = None;
+
+    for (index, span) in spans.iter().enumerate() {
+        match span {
+            VerseSpan::Text(text) => {
+                push_rtl_text_clusters(
+                    ui,
+                    &mut clusters,
+                    &mut current,
+                    &mut pending_gap,
+                    text,
+                    &body,
+                    &space_fmt,
+                    hebrew.as_ref(),
+                    None,
+                );
+                if needs_word_gap(span, spans.get(index + 1)) {
+                    if !current.is_empty() {
+                        clusters.push(RtlCluster {
+                            gap_before: pending_gap.take(),
+                            tokens: std::mem::take(&mut current),
+                        });
+                    }
+                    if !clusters.is_empty() {
+                        pending_gap = Some(make_rtl_space(ui, space_fmt.clone(), 0.0, None));
+                    }
+                }
+            }
+            VerseSpan::Jesus(text) => {
+                push_rtl_text_clusters(
+                    ui,
+                    &mut clusters,
+                    &mut current,
+                    &mut pending_gap,
+                    text,
+                    &jesus_body,
+                    &space_fmt,
+                    hebrew.as_ref(),
+                    None,
+                );
+                if needs_word_gap(span, spans.get(index + 1)) {
+                    if !current.is_empty() {
+                        clusters.push(RtlCluster {
+                            gap_before: pending_gap.take(),
+                            tokens: std::mem::take(&mut current),
+                        });
+                    }
+                    if !clusters.is_empty() {
+                        pending_gap = Some(make_rtl_space(ui, space_fmt.clone(), 0.0, None));
+                    }
+                }
+            }
+            VerseSpan::Strong {
+                display,
+                morph,
+                lemma,
+            } => {
+                if display.is_empty() {
+                    continue;
+                }
+                current.push(make_rtl_token(
+                    ui,
+                    display.clone(),
+                    strong_fmt.clone(),
+                    0.0,
+                    true,
+                    Some(StrongMeta {
+                        display: display.clone(),
+                        morph: morph.clone(),
+                        lemma: lemma.clone(),
+                    }),
+                ));
+                if gap_after_strong(spans.get(index + 1)) {
+                    clusters.push(RtlCluster {
+                        gap_before: pending_gap.take(),
+                        tokens: std::mem::take(&mut current),
+                    });
+                    pending_gap = Some(make_rtl_space(ui, space_fmt.clone(), 3.0, None));
+                }
+            }
+            VerseSpan::Annotation {
+                original,
+                transliteration,
+                pronunciation,
+                glosses,
+                references,
+            } => {
+                let mut notes = Vec::new();
+                if let Some(value) = original {
+                    notes.push(value.clone());
+                }
+                if let Some(value) = transliteration {
+                    notes.push(value.clone());
+                }
+                if let Some(value) = pronunciation {
+                    notes.push(value.clone());
+                }
+                notes.extend(glosses.clone());
+                notes.extend(references.clone());
+                if !notes.is_empty() {
+                    if !current.is_empty() {
+                        clusters.push(RtlCluster {
+                            gap_before: pending_gap.take(),
+                            tokens: std::mem::take(&mut current),
+                        });
+                    }
+                    if !clusters.is_empty() && pending_gap.is_none() {
+                        pending_gap = Some(make_rtl_space(ui, note_fmt.clone(), 0.0, None));
+                    }
+                    push_rtl_text_clusters(
+                        ui,
+                        &mut clusters,
+                        &mut current,
+                        &mut pending_gap,
+                        &notes.join(" · "),
+                        &note_fmt,
+                        &note_fmt,
+                        hebrew.as_ref(),
+                        None,
+                    );
+                }
+            }
+            VerseSpan::Footnote(note) => {
+                if !note.trim().is_empty() {
+                    if !current.is_empty() {
+                        clusters.push(RtlCluster {
+                            gap_before: pending_gap.take(),
+                            tokens: std::mem::take(&mut current),
+                        });
+                    }
+                    if !clusters.is_empty() && pending_gap.is_none() {
+                        pending_gap = Some(make_rtl_space(ui, note_fmt.clone(), 0.0, None));
+                    }
+                    push_rtl_text_clusters(
+                        ui,
+                        &mut clusters,
+                        &mut current,
+                        &mut pending_gap,
+                        note,
+                        &note_fmt,
+                        &note_fmt,
+                        hebrew.as_ref(),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        clusters.push(RtlCluster {
+            gap_before: pending_gap.take(),
+            tokens: current,
+        });
+    }
+
+    let lines = wrap_rtl_clusters(clusters, wrap_width);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = f32::INFINITY;
+    job.break_on_newline = true;
+    job.halign = egui::Align::RIGHT;
+
+    let mut glyph_cursor = 0usize;
+    let mut strongs = Vec::new();
+    for (line_idx, line) in lines.iter().enumerate() {
+        if line_idx > 0 {
+            push_section(&mut job, "\n", 0.0, space_fmt.clone());
+            glyph_cursor += 1;
+        }
+        let (order, leadings, _) = rtl_visual_line(line);
+        for (vis_idx, &tok_idx) in order.iter().enumerate() {
+            let tok = &line[tok_idx];
+            let start = glyph_cursor;
+            push_section(&mut job, &tok.text, leadings[vis_idx], tok.format.clone());
+            glyph_cursor += tok.glyphs;
+            if let Some(meta) = &tok.meta {
+                strongs.push(StrongHit {
+                    start,
+                    end: glyph_cursor,
+                    display: meta.display.clone(),
+                    morph: meta.morph.clone(),
+                    lemma: meta.lemma.clone(),
+                });
+            }
+        }
+    }
+
+    let galley = ui.painter().layout_job(job);
+    VerseLayout { galley, strongs }
+}
+
 fn verse_layout(
     ui: &egui::Ui,
     spans: &[VerseSpan],
@@ -2685,6 +3183,9 @@ fn verse_layout(
     font: f32,
     palette: &UiPalette,
 ) -> VerseLayout {
+    if graphe_domain::bidi::is_rtl_verse(spans) {
+        return rtl_verse_layout(ui, spans, text_width, font, palette);
+    }
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = text_width;
     job.break_on_newline = true;
@@ -2831,6 +3332,254 @@ fn row_height_from_galley(layout_height: f32, font: f32, ref_count: usize, wrap_
     text + refs + ROW_GAP
 }
 
+fn piece_has_rtl(piece: &CommentaryPiece) -> bool {
+    match piece {
+        CommentaryPiece::Text(text)
+        | CommentaryPiece::Heading(text)
+        | CommentaryPiece::Rich { text, .. }
+        | CommentaryPiece::Link { label: text, .. } => {
+            graphe_domain::bidi::direction_counts(text).0 > 0
+        }
+        CommentaryPiece::Break
+        | CommentaryPiece::ParagraphBreak
+        | CommentaryPiece::HeadingBreak => false,
+    }
+}
+
+fn commentary_paragraph_is_rtl(pieces: &[CommentaryPiece]) -> bool {
+    let mut rtl = 0usize;
+    let mut ltr = 0usize;
+    for piece in pieces {
+        if let CommentaryPiece::Text(text)
+        | CommentaryPiece::Heading(text)
+        | CommentaryPiece::Rich { text, .. } = piece
+        {
+            let (r, l) = graphe_domain::bidi::direction_counts(text);
+            rtl += r;
+            ltr += l;
+        }
+    }
+    if rtl == 0 && ltr == 0 {
+        for piece in pieces {
+            if let CommentaryPiece::Link { label, .. } = piece {
+                let (r, l) = graphe_domain::bidi::direction_counts(label);
+                rtl += r;
+                ltr += l;
+            }
+        }
+    }
+    rtl > 0 && rtl >= ltr
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_rtl_commentary_paragraph(
+    ui: &egui::Ui,
+    job: &mut egui::text::LayoutJob,
+    chars: &mut usize,
+    links: &mut Vec<LinkHit>,
+    pieces: &[CommentaryPiece],
+    width: f32,
+    body: &egui::TextFormat,
+    link_fmt: &egui::TextFormat,
+    heading: &egui::TextFormat,
+    bold_family: &egui::FontFamily,
+    bold_faces: bool,
+    hebrew: Option<&egui::FontFamily>,
+) {
+    let mut clusters: Vec<RtlCluster<LinkMeta>> = Vec::new();
+    let mut current: Vec<RtlToken<LinkMeta>> = Vec::new();
+    let mut pending_gap: Option<RtlToken<LinkMeta>> = None;
+
+    for piece in pieces {
+        match piece {
+            CommentaryPiece::Heading(text) => push_rtl_text_clusters(
+                ui,
+                &mut clusters,
+                &mut current,
+                &mut pending_gap,
+                text,
+                heading,
+                body,
+                hebrew,
+                None,
+            ),
+            CommentaryPiece::Text(text) => push_rtl_text_clusters(
+                ui,
+                &mut clusters,
+                &mut current,
+                &mut pending_gap,
+                text,
+                body,
+                body,
+                hebrew,
+                None,
+            ),
+            CommentaryPiece::Rich {
+                text,
+                italic,
+                bold,
+                underline,
+            } => {
+                let mut format = body.clone();
+                format.italics = *italic;
+                if *underline {
+                    format.underline = egui::Stroke::new(1.0_f32, format.color);
+                }
+                if *bold && bold_faces {
+                    format.font_id.family = bold_family.clone();
+                }
+                push_rtl_text_clusters(
+                    ui,
+                    &mut clusters,
+                    &mut current,
+                    &mut pending_gap,
+                    text,
+                    &format,
+                    body,
+                    hebrew,
+                    None,
+                );
+            }
+            CommentaryPiece::Link {
+                label,
+                book,
+                chapter,
+                verse,
+            } => {
+                let meta = LinkMeta {
+                    book: *book,
+                    chapter: *chapter,
+                    verse: *verse,
+                };
+                push_rtl_text_clusters(
+                    ui,
+                    &mut clusters,
+                    &mut current,
+                    &mut pending_gap,
+                    label,
+                    link_fmt,
+                    body,
+                    hebrew,
+                    Some(meta),
+                );
+            }
+            CommentaryPiece::Break
+            | CommentaryPiece::ParagraphBreak
+            | CommentaryPiece::HeadingBreak => {}
+        }
+    }
+    if !current.is_empty() {
+        clusters.push(RtlCluster {
+            gap_before: pending_gap.take(),
+            tokens: current,
+        });
+    }
+
+    let lines = wrap_rtl_clusters(clusters, (width - 1.0).max(1.0));
+    for (line_idx, line) in lines.iter().enumerate() {
+        if line_idx > 0 {
+            push_section(job, "\n", 0.0, body.clone());
+            *chars += 1;
+        }
+        let (order, mut leadings, line_width) = rtl_visual_line(line);
+        if let Some(first) = leadings.first_mut() {
+            *first += (width - line_width - 1.0).floor().max(0.0);
+        }
+        for (vis_idx, &tok_idx) in order.iter().enumerate() {
+            let tok = &line[tok_idx];
+            let start = *chars;
+            push_section(job, &tok.text, leadings[vis_idx], tok.format.clone());
+            *chars += tok.glyphs;
+            if let Some(meta) = tok.meta {
+                if let Some(prev) = links.last_mut() {
+                    if prev.end == start
+                        && prev.book == meta.book
+                        && prev.chapter == meta.chapter
+                        && prev.verse == meta.verse
+                    {
+                        prev.end = *chars;
+                        continue;
+                    }
+                }
+                links.push(LinkHit {
+                    start,
+                    end: *chars,
+                    book: meta.book,
+                    chapter: meta.chapter,
+                    verse: meta.verse,
+                });
+            }
+        }
+    }
+}
+
+fn push_chars_measured(
+    ui: &egui::Ui,
+    job: &mut egui::text::LayoutJob,
+    chars: &mut usize,
+    text: &str,
+    format: egui::TextFormat,
+    hebrew: Option<&egui::FontFamily>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let shown = graphe_domain::bidi::display_text(text);
+    let shown = shown.as_ref();
+    if graphe_domain::bidi::contains_hebrew(shown) {
+        for (run, is_hebrew) in graphe_domain::bidi::split_script_runs(shown) {
+            if run.is_empty() {
+                continue;
+            }
+            let mut run_fmt = format.clone();
+            if is_hebrew {
+                if let Some(family) = hebrew {
+                    run_fmt.font_id.family = family.clone();
+                }
+                run_fmt.extra_letter_spacing = 0.0;
+            }
+            let (_, glyphs) = measure_section(ui, run, run_fmt.clone());
+            push_section(job, run, 0.0, run_fmt);
+            *chars += glyphs;
+        }
+    } else {
+        let (_, glyphs) = measure_section(ui, shown, format.clone());
+        push_section(job, shown, 0.0, format);
+        *chars += glyphs;
+    }
+}
+
+fn push_commentary_break(
+    job: &mut egui::text::LayoutJob,
+    chars: &mut usize,
+    piece: &CommentaryPiece,
+    font: f32,
+    text_color: egui::Color32,
+    body: &egui::TextFormat,
+    unmerged: bool,
+) {
+    let mut emit = |fmt: egui::TextFormat| {
+        if unmerged {
+            push_section(job, "\n", 0.0, fmt);
+            *chars += 1;
+        } else {
+            push_chars(job, chars, "\n", fmt, None);
+        }
+    };
+    match piece {
+        CommentaryPiece::Break => emit(body.clone()),
+        CommentaryPiece::ParagraphBreak => {
+            emit(body.clone());
+            emit(text_format((font * 0.45).max(6.0), text_color));
+        }
+        CommentaryPiece::HeadingBreak => {
+            emit(body.clone());
+            emit(text_format((font * 0.65).max(8.0), text_color));
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn commentary_layout(
     ui: &egui::Ui,
     pieces: &[CommentaryPiece],
@@ -2852,69 +3601,218 @@ pub(crate) fn commentary_layout(
     let bold_family = egui::FontFamily::Name(crate::paint::BOLD_FAMILY.into());
     let bold_faces = crate::paint::has_bold_family(ui.ctx());
     let hebrew = crate::paint::hebrew_family(ui.ctx());
+
+    let has_rtl = pieces.iter().any(piece_has_rtl);
+    if !has_rtl {
+        for piece in pieces {
+            match piece {
+                CommentaryPiece::Break
+                | CommentaryPiece::ParagraphBreak
+                | CommentaryPiece::HeadingBreak => {
+                    push_commentary_break(&mut job, &mut chars, piece, font, text_color, &body, false);
+                }
+                CommentaryPiece::Heading(text) => {
+                    push_chars(&mut job, &mut chars, text, heading.clone(), hebrew.as_ref())
+                }
+                CommentaryPiece::Text(text) => {
+                    push_chars(&mut job, &mut chars, text, body.clone(), hebrew.as_ref())
+                }
+                CommentaryPiece::Rich {
+                    text,
+                    italic,
+                    bold,
+                    underline,
+                } => {
+                    let mut format = body.clone();
+                    format.italics = *italic;
+                    if *underline {
+                        format.underline = egui::Stroke::new(1.0_f32, format.color);
+                    }
+                    if *bold && bold_faces {
+                        format.font_id.family = bold_family.clone();
+                    }
+                    push_chars(&mut job, &mut chars, text, format, hebrew.as_ref());
+                }
+                CommentaryPiece::Link {
+                    label,
+                    book,
+                    chapter,
+                    verse,
+                } => {
+                    let start = chars;
+                    push_chars(&mut job, &mut chars, label, link_fmt.clone(), hebrew.as_ref());
+                    links.push(LinkHit {
+                        start,
+                        end: chars,
+                        book: *book,
+                        chapter: *chapter,
+                        verse: *verse,
+                    });
+                }
+            }
+        }
+        return (ui.painter().layout_job(job), links);
+    }
+
+    let mut paragraph: Vec<CommentaryPiece> = Vec::new();
+    let flush = |para: &mut Vec<CommentaryPiece>,
+                 job: &mut egui::text::LayoutJob,
+                 chars: &mut usize,
+                 links: &mut Vec<LinkHit>| {
+        if para.is_empty() {
+            return;
+        }
+        if commentary_paragraph_is_rtl(para) {
+            emit_rtl_commentary_paragraph(
+                ui,
+                job,
+                chars,
+                links,
+                para,
+                width,
+                &body,
+                &link_fmt,
+                &heading,
+                &bold_family,
+                bold_faces,
+                hebrew.as_ref(),
+            );
+        } else {
+            for item in para.iter() {
+                match item {
+                    CommentaryPiece::Heading(text) => {
+                        push_chars_measured(ui, job, chars, text, heading.clone(), hebrew.as_ref())
+                    }
+                    CommentaryPiece::Text(text) => {
+                        push_chars_measured(ui, job, chars, text, body.clone(), hebrew.as_ref())
+                    }
+                    CommentaryPiece::Rich {
+                        text,
+                        italic,
+                        bold,
+                        underline,
+                    } => {
+                        let mut format = body.clone();
+                        format.italics = *italic;
+                        if *underline {
+                            format.underline = egui::Stroke::new(1.0_f32, format.color);
+                        }
+                        if *bold && bold_faces {
+                            format.font_id.family = bold_family.clone();
+                        }
+                        push_chars_measured(ui, job, chars, text, format, hebrew.as_ref());
+                    }
+                    CommentaryPiece::Link {
+                        label,
+                        book,
+                        chapter,
+                        verse,
+                    } => {
+                        let start = *chars;
+                        push_chars_measured(
+                            ui,
+                            job,
+                            chars,
+                            label,
+                            link_fmt.clone(),
+                            hebrew.as_ref(),
+                        );
+                        links.push(LinkHit {
+                            start,
+                            end: *chars,
+                            book: *book,
+                            chapter: *chapter,
+                            verse: *verse,
+                        });
+                    }
+                    CommentaryPiece::Break
+                    | CommentaryPiece::ParagraphBreak
+                    | CommentaryPiece::HeadingBreak => {}
+                }
+            }
+        }
+        para.clear();
+    };
+
     for piece in pieces {
         match piece {
-            CommentaryPiece::Break => push_chars(&mut job, &mut chars, "\n", body.clone(), None),
-            CommentaryPiece::ParagraphBreak => {
-                push_chars(&mut job, &mut chars, "\n", body.clone(), None);
-                push_chars(
-                    &mut job,
-                    &mut chars,
-                    "\n",
-                    text_format((font * 0.45).max(6.0), text_color),
-                    None,
-                );
+            CommentaryPiece::Break
+            | CommentaryPiece::ParagraphBreak
+            | CommentaryPiece::HeadingBreak => {
+                flush(&mut paragraph, &mut job, &mut chars, &mut links);
+                push_commentary_break(&mut job, &mut chars, piece, font, text_color, &body, true);
             }
-            CommentaryPiece::HeadingBreak => {
-                push_chars(&mut job, &mut chars, "\n", body.clone(), None);
-                push_chars(
-                    &mut job,
-                    &mut chars,
-                    "\n",
-                    text_format((font * 0.65).max(8.0), text_color),
-                    None,
-                );
+            CommentaryPiece::Text(text) if text.contains('\n') => {
+                for (idx, line) in text.split('\n').enumerate() {
+                    if idx > 0 {
+                        flush(&mut paragraph, &mut job, &mut chars, &mut links);
+                        push_commentary_break(
+                            &mut job,
+                            &mut chars,
+                            &CommentaryPiece::Break,
+                            font,
+                            text_color,
+                            &body,
+                            true,
+                        );
+                    }
+                    if !line.is_empty() {
+                        paragraph.push(CommentaryPiece::Text(line.to_string()));
+                    }
+                }
             }
-            CommentaryPiece::Heading(text) => {
-                push_chars(&mut job, &mut chars, text, heading.clone(), hebrew.as_ref())
-            }
-            CommentaryPiece::Text(text) => {
-                push_chars(&mut job, &mut chars, text, body.clone(), hebrew.as_ref())
+            CommentaryPiece::Heading(text) if text.contains('\n') => {
+                for (idx, line) in text.split('\n').enumerate() {
+                    if idx > 0 {
+                        flush(&mut paragraph, &mut job, &mut chars, &mut links);
+                        push_commentary_break(
+                            &mut job,
+                            &mut chars,
+                            &CommentaryPiece::Break,
+                            font,
+                            text_color,
+                            &body,
+                            true,
+                        );
+                    }
+                    if !line.is_empty() {
+                        paragraph.push(CommentaryPiece::Heading(line.to_string()));
+                    }
+                }
             }
             CommentaryPiece::Rich {
                 text,
                 italic,
                 bold,
                 underline,
-            } => {
-                let mut format = body.clone();
-                format.italics = *italic;
-                if *underline {
-                    format.underline = egui::Stroke::new(1.0_f32, format.color);
+            } if text.contains('\n') => {
+                for (idx, line) in text.split('\n').enumerate() {
+                    if idx > 0 {
+                        flush(&mut paragraph, &mut job, &mut chars, &mut links);
+                        push_commentary_break(
+                            &mut job,
+                            &mut chars,
+                            &CommentaryPiece::Break,
+                            font,
+                            text_color,
+                            &body,
+                            true,
+                        );
+                    }
+                    if !line.is_empty() {
+                        paragraph.push(CommentaryPiece::Rich {
+                            text: line.to_string(),
+                            italic: *italic,
+                            bold: *bold,
+                            underline: *underline,
+                        });
+                    }
                 }
-                if *bold && bold_faces {
-                    format.font_id.family = bold_family.clone();
-                }
-                push_chars(&mut job, &mut chars, text, format, hebrew.as_ref());
             }
-            CommentaryPiece::Link {
-                label,
-                book,
-                chapter,
-                verse,
-            } => {
-                let start = chars;
-                push_chars(&mut job, &mut chars, label, link_fmt.clone(), hebrew.as_ref());
-                links.push(LinkHit {
-                    start,
-                    end: chars,
-                    book: *book,
-                    chapter: *chapter,
-                    verse: *verse,
-                });
-            }
+            other => paragraph.push(other.clone()),
         }
     }
+    flush(&mut paragraph, &mut job, &mut chars, &mut links);
     (ui.painter().layout_job(job), links)
 }
 
@@ -2922,6 +3820,19 @@ fn char_index_at(galley: &egui::Galley, origin: egui::Pos2, pos: egui::Pos2) -> 
     let local = pos - origin;
     let cursor = egui::pos2(local.x, local.y);
     if !galley.rect.expand(3.0).contains(cursor) {
+        return None;
+    }
+    let hit_row = galley
+        .rows
+        .iter()
+        .find(|row| local.y >= row.min_y() - 3.0 && local.y <= row.max_y() + 3.0)?;
+    let content_min_x = hit_row.pos.x
+        + hit_row
+            .glyphs
+            .first()
+            .map_or(0.0, |glyph| glyph.pos.x);
+    let content_max_x = hit_row.pos.x + hit_row.size.x;
+    if local.x < content_min_x - 3.0 || local.x > content_max_x + 3.0 {
         return None;
     }
     Some(galley.cursor_from_pos(local).index.0)
@@ -3392,6 +4303,252 @@ mod tests {
                 .0;
                 assert!(para.rect.height() > line.rect.height());
                 assert!(heading.rect.height() > para.rect.height());
+            });
+        });
+    }
+
+    fn row_glyph_x_range(galley: &egui::Galley, row_idx: usize, needle: &str) -> (f32, f32) {
+        let row = &galley.rows[row_idx];
+        let want: Vec<char> = needle.chars().collect();
+        for start in 0..row.glyphs.len() {
+            if start + want.len() > row.glyphs.len() {
+                break;
+            }
+            if row.glyphs[start..start + want.len()]
+                .iter()
+                .zip(&want)
+                .all(|(g, &c)| g.chr == c)
+            {
+                let min_x = row.pos.x + row.glyphs[start].pos.x;
+                let max_x = row.pos.x + row.glyphs[start + want.len() - 1].max_x();
+                return (min_x, max_x);
+            }
+        }
+        let glyphs: Vec<char> = row.glyphs.iter().map(|g| g.chr).collect();
+        panic!("missing {needle:?} in row {row_idx}: {glyphs:?}");
+    }
+
+    #[test]
+    fn hebrew_verse_with_strongs_flows_rtl_and_keeps_strongs_hits_accurate() {
+        let ctx = egui::Context::default();
+        crate::paint::install_fonts(&ctx);
+        let _ = ctx.run_test_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let spans = vec![
+                    VerseSpan::Text("בְּרֵאשִׁית".into()),
+                    strong("H7225"),
+                    VerseSpan::Text("בָּרָא".into()),
+                    strong("H1254"),
+                    VerseSpan::Text("אֱלֹהִים".into()),
+                    strong("H430"),
+                ];
+                let palette = graphe_domain::theme::palette(false);
+                let layout = verse_layout(ui, &spans, 520.0, 20.0, palette);
+                assert_eq!(layout.galley.job.halign, egui::Align::RIGHT);
+                assert_eq!(layout.galley.rows.len(), 1);
+                assert!(
+                    layout.galley.rect.right().abs() <= 1.0,
+                    "RTL galley right-aligns to x=0: {:?}",
+                    layout.galley.rect
+                );
+
+                // Visual left-to-right order must be: H430 אֱלֹהִים H1254 בָּרָא H7225 בְּרֵאשִׁית.
+                let (h430_min, h430_max) = row_glyph_x_range(&layout.galley, 0, "H430");
+                let (h1254_min, h1254_max) = row_glyph_x_range(&layout.galley, 0, "H1254");
+                let (h7225_min, h7225_max) = row_glyph_x_range(&layout.galley, 0, "H7225");
+                assert!(
+                    h430_max < h1254_min && h1254_max < h7225_min,
+                    "Strong's tags must flow right-to-left: H430=({h430_min}..{h430_max}), H1254=({h1254_min}..{h1254_max}), H7225=({h7225_min}..{h7225_max})"
+                );
+                // Internal LTR character order inside H7225: 'H' left of '7' left of '5'.
+                let row = &layout.galley.rows[0];
+                let h_glyph = row.glyphs.iter().find(|g| g.chr == 'H').unwrap();
+                let five_glyph = row.glyphs.iter().rev().find(|g| g.chr == '5').unwrap();
+                assert!(h_glyph.pos.x < five_glyph.pos.x);
+
+                // Check strong_at hit-testing on every Strong's tag and miss in empty left margin.
+                let row_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(556.0, 32.0));
+                let origin = super::verse_galley_origin(row_rect, 520.0, &layout);
+                assert_eq!(layout.strongs.len(), 3);
+                for hit in &layout.strongs {
+                    let start_rect = layout
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(hit.start));
+                    let mid = origin + egui::vec2(start_rect.min.x + 6.0, start_rect.center().y);
+                    let found = super::strong_at(&layout, origin, mid)
+                        .unwrap_or_else(|| panic!("expected hit for {} at {mid:?}", hit.display));
+                    assert_eq!(found.display, hit.display);
+                }
+                let empty_left = egui::pos2(row_rect.left() + 40.0, origin.y + 8.0);
+                assert!(
+                    super::strong_at(&layout, origin, empty_left).is_none(),
+                    "empty space to the left of an RTL verse must not hit a Strong's tag"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn hebrew_verse_wraps_lines_in_logical_rtl_order_with_and_without_strongs() {
+        let ctx = egui::Context::default();
+        crate::paint::install_fonts(&ctx);
+        let _ = ctx.run_test_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let palette = graphe_domain::theme::palette(false);
+                // With Strong's: narrow width forces wrapping onto >= 2 rows.
+                let spans = vec![
+                    VerseSpan::Text("בְּרֵאשִׁית".into()),
+                    strong("H7225"),
+                    VerseSpan::Text("בָּרָא".into()),
+                    strong("H1254"),
+                    VerseSpan::Text("אֱלֹהִים".into()),
+                    strong("H430"),
+                    VerseSpan::Text("אֵת".into()),
+                    strong("H853"),
+                    VerseSpan::Text("הַשָּׁמַיִם".into()),
+                    strong("H8064"),
+                    VerseSpan::Text("וְאֵת".into()),
+                    strong("H853"),
+                    VerseSpan::Text("הָאָרֶץ׃".into()),
+                    strong("H776"),
+                ];
+                let layout = verse_layout(ui, &spans, 260.0, 20.0, palette);
+                assert!(
+                    layout.galley.rows.len() >= 2,
+                    "expected wrapped RTL lines, got {}",
+                    layout.galley.rows.len()
+                );
+                // First word's Strong's tag (H7225) must be on row 0; last (H776) on the last row.
+                let first_row_text = layout.galley.rows[0].text();
+                let last_row_text = layout.galley.rows.last().unwrap().text();
+                assert!(
+                    first_row_text.contains("H7225"),
+                    "row 0 must start with the beginning of the verse: {first_row_text:?}"
+                );
+                assert!(
+                    last_row_text.contains("H776"),
+                    "last row must contain the end of the verse: {last_row_text:?}"
+                );
+                for row in &layout.galley.rows {
+                    assert!(
+                        row.rect().right().abs() <= 1.5,
+                        "every wrapped RTL row must right-align: {:?}",
+                        row.rect()
+                    );
+                }
+
+                // Hit-test the Strong's tag on the last wrapped row.
+                let row_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(296.0, 120.0));
+                let origin = super::verse_galley_origin(row_rect, 260.0, &layout);
+                let last_hit = layout
+                    .strongs
+                    .iter()
+                    .find(|hit| hit.display == "H776")
+                    .expect("H776 hit");
+                let pos = layout
+                    .galley
+                    .pos_from_cursor(egui::text::CCursor::new(last_hit.start));
+                let click = origin + egui::vec2(pos.min.x + 6.0, pos.center().y);
+                assert_eq!(
+                    super::strong_at(&layout, origin, click).map(|h| h.display.as_str()),
+                    Some("H776")
+                );
+
+                // Without Strong's (plain WLC): also wraps in logical RTL order.
+                let plain_spans = vec![VerseSpan::Text(
+                    "בְּרֵאשִׁית בָּרָא אֱלֹהִים אֵת הַשָּׁמַיִם וְאֵת הָאָרֶץ׃".into(),
+                )];
+                let plain = verse_layout(ui, &plain_spans, 220.0, 20.0, palette);
+                assert_eq!(plain.galley.job.halign, egui::Align::RIGHT);
+                assert!(plain.galley.rows.len() >= 2);
+                assert!(
+                    plain.galley.rows[0].text().contains('ב'),
+                    "row 0 holds the start of the verse"
+                );
+                assert!(
+                    plain.galley.rows.last().unwrap().text().contains('׃'),
+                    "last row holds sof pasuq at the end of the verse"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn hebrew_commentary_paragraph_flows_rtl_and_keeps_links_clickable() {
+        let ctx = egui::Context::default();
+        crate::paint::install_fonts(&ctx);
+        let _ = ctx.run_test_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let pieces = vec![
+                    CommentaryPiece::Heading("1".into()),
+                    CommentaryPiece::ParagraphBreak,
+                    CommentaryPiece::Text("בְּרֵאשִׁית ".into()),
+                    CommentaryPiece::Link {
+                        label: "Gn 1:1".into(),
+                        book: 10,
+                        chapter: 1,
+                        verse: Some(1),
+                    },
+                    CommentaryPiece::Text(" אָמַר רַבִּי".into()),
+                    CommentaryPiece::ParagraphBreak,
+                    CommentaryPiece::Text("אֱלֹהִים (Elohim) significa Deus em hebraico.".into()),
+                ];
+                let width = 480.0;
+                let (galley, links) = super::commentary_layout(
+                    ui,
+                    &pieces,
+                    width,
+                    18.0,
+                    egui::Color32::BLACK,
+                    egui::Color32::BLUE,
+                );
+                assert_eq!(links.len(), 1);
+                let hit = links[0];
+                assert_eq!((hit.book, hit.chapter, hit.verse), (10, 1, Some(1)));
+
+                // Find the Hebrew paragraph row (contains "Gn 1:1").
+                let rtl_row_idx = galley
+                    .rows
+                    .iter()
+                    .position(|row| row.text().contains("Gn"))
+                    .expect("Hebrew commentary row with link");
+                let rtl_row = &galley.rows[rtl_row_idx];
+                // Right-aligned within width: first glyph starts well past x=0, right edge near width.
+                let first_x = rtl_row.pos.x + rtl_row.glyphs.first().unwrap().pos.x;
+                assert!(
+                    first_x > 100.0,
+                    "RTL commentary row should be right-aligned (first_x={first_x})"
+                );
+                assert!(
+                    (rtl_row.pos.x + rtl_row.size.x - width).abs() <= 4.0,
+                    "RTL commentary row right edge should sit near width={width}: {}",
+                    rtl_row.pos.x + rtl_row.size.x
+                );
+
+                // Clicking the link succeeds; clicking empty space to the left misses.
+                let link_rect = galley.pos_from_cursor(egui::text::CCursor::new(hit.start));
+                let link_pos = egui::pos2(link_rect.min.x + 8.0, link_rect.center().y);
+                let found = super::link_at(&galley, egui::Pos2::ZERO, &links, link_pos)
+                    .expect("link_at must hit inline LTR link inside RTL commentary paragraph");
+                assert_eq!((found.book, found.chapter, found.verse), (10, 1, Some(1)));
+
+                let empty_left = egui::pos2(10.0, link_rect.center().y);
+                assert!(
+                    super::link_at(&galley, egui::Pos2::ZERO, &links, empty_left).is_none(),
+                    "empty space left of RTL commentary paragraph must not hit link"
+                );
+
+                // Portuguese paragraph quoting a Hebrew word must stay left-aligned LTR.
+                let ltr_row = galley
+                    .rows
+                    .iter()
+                    .find(|row| row.text().contains("significa"))
+                    .expect("Portuguese paragraph row");
+                let ltr_first_x = ltr_row.pos.x + ltr_row.glyphs.first().unwrap().pos.x;
+                assert!(
+                    ltr_first_x < 4.0,
+                    "LTR commentary paragraph quoting Hebrew must stay left-aligned (x={ltr_first_x})"
+                );
             });
         });
     }
