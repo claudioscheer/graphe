@@ -6,6 +6,7 @@
 //! do not trigger unexpected BiDi reordering.
 
 use std::borrow::Cow;
+use unicode_normalization::char::is_combining_mark;
 
 /// Keep RTL text in logical order for egui's native BiDi/shaping, while
 /// normalizing isolated Hebrew punctuation in non-RTL text.
@@ -27,6 +28,10 @@ pub fn direction_counts(text: &str) -> (usize, usize) {
     let mut rtl = 0usize;
     let mut ltr = 0usize;
     for ch in text.chars() {
+        // Rust treats many Hebrew vowel points as alphabetic.
+        if is_combining_mark(ch) {
+            continue;
+        }
         if is_rtl_letter(ch) {
             rtl += 1;
         } else if ch.is_alphabetic() {
@@ -36,11 +41,16 @@ pub fn direction_counts(text: &str) -> (usize, usize) {
     (rtl, ltr)
 }
 
+/// Decide paragraph direction from accumulated strong letter counts.
+pub fn predominantly_rtl(rtl: usize, ltr: usize) -> bool {
+    rtl > 0 && rtl >= ltr
+}
+
 /// True when `text` has strong RTL letters and at least as many RTL letters as
 /// LTR letters, indicating an RTL paragraph base direction.
 pub fn is_rtl_paragraph(text: &str) -> bool {
     let (rtl, ltr) = direction_counts(text);
-    rtl > 0 && rtl >= ltr
+    predominantly_rtl(rtl, ltr)
 }
 
 /// True when a verse's primary text (`Text` and `Jesus` spans) is right-to-left.
@@ -55,7 +65,7 @@ pub fn is_rtl_verse(spans: &[crate::markup::VerseSpan]) -> bool {
             ltr += l;
         }
     }
-    rtl > 0 && rtl >= ltr
+    predominantly_rtl(rtl, ltr)
 }
 
 /// Directional class of an inline run inside an RTL paragraph.
@@ -71,18 +81,10 @@ pub enum RunDir {
 
 /// Classify an inline run for visual line reordering inside an RTL paragraph.
 pub fn classify_run(text: &str) -> RunDir {
-    let mut has_rtl = false;
-    let mut has_ltr_or_digit = false;
-    for ch in text.chars() {
-        if is_rtl_letter(ch) {
-            has_rtl = true;
-        } else if ch.is_alphabetic() || ch.is_ascii_digit() {
-            has_ltr_or_digit = true;
-        }
-    }
-    if has_rtl {
+    let (rtl, ltr) = direction_counts(text);
+    if rtl > 0 {
         RunDir::Rtl
-    } else if has_ltr_or_digit {
+    } else if ltr > 0 || text.bytes().any(|byte| byte.is_ascii_digit()) {
         RunDir::Ltr
     } else {
         RunDir::Neutral
@@ -295,6 +297,17 @@ mod tests {
                 (" ’elohiym", false),
             ]
         );
+    }
+
+    #[test]
+    fn vowel_points_do_not_change_the_direction_of_genesis_2_25() {
+        let verse = "וַיִּֽהְי֤וּ<S>1961</S> שְׁנֵיהֶם֙<S>8147</S> עֲרוּמִּ֔ים<S>6174</S> הָֽאָדָ֖ם<S>120</S> וְאִשְׁתּ֑וֹ<S>802</S> וְלֹ֖א<S>3808</S> יִתְבֹּשָֽׁשׁוּ׃<S>954</S>";
+        for show_strongs in [false, true] {
+            let (spans, _) = crate::markup::verse_spans(verse, show_strongs, "H");
+            assert!(super::is_rtl_verse(&spans));
+        }
+        assert_eq!(super::direction_counts("וַיִּֽהְי֤וּ"), (5, 0));
+        assert_eq!(super::classify_run("ִַּ"), super::RunDir::Neutral);
     }
 
     #[test]
