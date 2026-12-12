@@ -868,11 +868,12 @@ impl GrapheApp {
         #[cfg(test)]
         crate::chrome::mark_layout(ui, "preview-verse", rect);
         if let Some(verse) = self.session.preview_verse {
-            ui.painter().text(
-                rect.left_top() + egui::vec2(8.0, 4.0),
-                egui::Align2::LEFT_TOP,
-                verse.to_string(),
-                egui::FontId::proportional(font * 0.8),
+            paint_verse_number(
+                ui,
+                rect,
+                &layout,
+                verse,
+                font,
                 paint::color(palette.ui_verse_num),
             );
         }
@@ -1109,11 +1110,12 @@ impl GrapheApp {
             0.0,
             bar,
         );
-        ui.painter().text(
-            rect.left_top() + egui::vec2(8.0, 4.0),
-            egui::Align2::LEFT_TOP,
-            verse.to_string(),
-            egui::FontId::proportional(font * 0.8),
+        paint_verse_number(
+            ui,
+            rect,
+            &layout,
+            verse,
+            font,
             paint::color(palette.ui_verse_num),
         );
         let origin = verse_galley_origin(rect, text_width, &layout);
@@ -2696,11 +2698,45 @@ fn verse_layout_key(spans: &[VerseSpan], text_width: f32, font: f32, palette: &U
     hasher.finish()
 }
 
-const RTL_VERSE_PAD_RIGHT: f32 = 8.0;
+const RTL_VERSE_PAD_LEFT: f32 = 8.0;
+
+fn paint_verse_number(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    layout: &VerseLayout,
+    verse: i64,
+    font: f32,
+    color: egui::Color32,
+) -> egui::Rect {
+    let (anchor, align) = if layout.galley.job.halign == egui::Align::RIGHT {
+        (
+            rect.right_top() + egui::vec2(-8.0, 4.0),
+            egui::Align2::RIGHT_TOP,
+        )
+    } else {
+        (
+            rect.left_top() + egui::vec2(8.0, 4.0),
+            egui::Align2::LEFT_TOP,
+        )
+    };
+    let label = verse.to_string();
+    let mut id = egui::FontId::proportional(font * 0.8);
+    // Leave a gap before the text even for three-digit verse numbers at 28px.
+    let available = VERSE_NUM_W - 10.0;
+    let width = ui
+        .painter()
+        .layout_no_wrap(label.clone(), id.clone(), color)
+        .size()
+        .x;
+    if width > available {
+        id.size *= available / width;
+    }
+    ui.painter().text(anchor, align, label, id, color)
+}
 
 fn verse_galley_origin(rect: egui::Rect, text_width: f32, layout: &VerseLayout) -> egui::Pos2 {
     if layout.galley.job.halign == egui::Align::RIGHT {
-        rect.left_top() + egui::vec2(VERSE_NUM_W + text_width - RTL_VERSE_PAD_RIGHT, 4.0)
+        rect.left_top() + egui::vec2(text_width, 4.0)
     } else {
         rect.left_top() + egui::vec2(VERSE_NUM_W, 4.0)
     }
@@ -2973,7 +3009,7 @@ fn rtl_verse_layout(
     font: f32,
     palette: &UiPalette,
 ) -> VerseLayout {
-    let wrap_width = (text_width - RTL_VERSE_PAD_RIGHT).max(32.0);
+    let wrap_width = (text_width - RTL_VERSE_PAD_LEFT).max(32.0);
     let mut body = text_format(font, paint::color(palette.ui_text));
     body.extra_letter_spacing = 0.45;
     let mut jesus_body = text_format(font, paint::color(palette.ui_jesus_words));
@@ -3141,6 +3177,19 @@ fn rtl_verse_layout(
         });
     }
 
+    // A word and its tags must stay on one line. Only shrink a group
+    // when even an empty line cannot accommodate it.
+    for cluster in &mut clusters {
+        let (_, _, width) = rtl_visual_line(&cluster.tokens);
+        if width > wrap_width {
+            let scale = (wrap_width - 3.0) / width;
+            for token in &mut cluster.tokens {
+                token.format.font_id.size *= scale;
+                (token.width, token.glyphs) =
+                    measure_section(ui, &token.text, token.format.clone());
+            }
+        }
+    }
     let lines = wrap_rtl_clusters(clusters, wrap_width);
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
@@ -3200,30 +3249,30 @@ fn verse_layout(
     strong_fmt.valign = egui::Align::TOP;
     let note_fmt = text_format(font * 0.72, paint::color(palette.ui_text_muted));
     let hebrew = crate::paint::hebrew_family(ui.ctx());
+    // Strong's offsets index shaped glyphs. Combining marks and ligatures
+    // can change their count. Skip the extra measurement for plain verses.
+    let has_strongs = spans
+        .iter()
+        .any(|span| matches!(span, VerseSpan::Strong { .. }));
+    let append = |job: &mut egui::text::LayoutJob, count: &mut usize, text: &str, format| {
+        if has_strongs {
+            push_chars_measured(ui, job, count, text, format, hebrew.as_ref());
+        } else {
+            push_chars(job, count, text, format, hebrew.as_ref());
+        }
+    };
     for (index, span) in spans.iter().enumerate() {
         match span {
             VerseSpan::Text(text) => {
-                push_chars(&mut job, &mut chars, text, body.clone(), hebrew.as_ref());
+                append(&mut job, &mut chars, text, body.clone());
                 if needs_word_gap(span, spans.get(index + 1)) {
-                    push_chars(&mut job, &mut chars, " ", body.clone(), hebrew.as_ref());
+                    append(&mut job, &mut chars, " ", body.clone());
                 }
             }
             VerseSpan::Jesus(text) => {
-                push_chars(
-                    &mut job,
-                    &mut chars,
-                    text,
-                    jesus_body.clone(),
-                    hebrew.as_ref(),
-                );
+                append(&mut job, &mut chars, text, jesus_body.clone());
                 if needs_word_gap(span, spans.get(index + 1)) {
-                    push_chars(
-                        &mut job,
-                        &mut chars,
-                        " ",
-                        jesus_body.clone(),
-                        hebrew.as_ref(),
-                    );
+                    append(&mut job, &mut chars, " ", jesus_body.clone());
                 }
             }
             VerseSpan::Strong {
@@ -3269,23 +3318,16 @@ fn verse_layout(
                 notes.extend(glosses.clone());
                 notes.extend(references.clone());
                 if !notes.is_empty() {
-                    push_chars(
+                    append(
                         &mut job,
                         &mut chars,
                         &format!(" {}", notes.join(" · ")),
                         note_fmt.clone(),
-                        hebrew.as_ref(),
                     );
                 }
             }
             VerseSpan::Footnote(note) => {
-                push_chars(
-                    &mut job,
-                    &mut chars,
-                    &format!(" {note}"),
-                    note_fmt.clone(),
-                    hebrew.as_ref(),
-                );
+                append(&mut job, &mut chars, &format!(" {note}"), note_fmt.clone());
             }
         }
     }
@@ -3368,7 +3410,7 @@ fn commentary_paragraph_is_rtl(pieces: &[CommentaryPiece]) -> bool {
             }
         }
     }
-    rtl > 0 && rtl >= ltr
+    graphe_domain::bidi::predominantly_rtl(rtl, ltr)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3839,11 +3881,26 @@ fn char_index_at(galley: &egui::Galley, origin: egui::Pos2, pos: egui::Pos2) -> 
 }
 
 fn strong_at(layout: &VerseLayout, origin: egui::Pos2, pos: egui::Pos2) -> Option<&StrongHit> {
-    let index = char_index_at(&layout.galley, origin, pos)?;
-    layout
-        .strongs
-        .iter()
-        .find(|hit| index >= hit.start && index < hit.end)
+    // A caret snaps to the next character on the right half of a digit.
+    // Use the glyph under the pointer so the last digit is clickable too.
+    let local = (pos - origin).to_pos2();
+    let mut offset = 0;
+    for row in &layout.galley.rows {
+        if row.rect().contains(local) {
+            let x = local.x - row.pos.x;
+            let index = offset
+                + row
+                    .glyphs
+                    .iter()
+                    .position(|g| g.pos.x <= x && x < g.max_x())?;
+            return layout
+                .strongs
+                .iter()
+                .find(|hit| index >= hit.start && index < hit.end);
+        }
+        offset += row.glyphs.len() + usize::from(row.ends_with_newline);
+    }
+    None
 }
 
 pub(crate) fn link_at<'a>(
@@ -4326,6 +4383,86 @@ mod tests {
         }
         let glyphs: Vec<char> = row.glyphs.iter().map(|g| g.chr).collect();
         panic!("missing {needle:?} in row {row_idx}: {glyphs:?}");
+    }
+
+    #[test]
+    fn interlinear_strongs_follow_rendered_tags_after_pointed_hebrew() {
+        let text = concat!(
+            "<E>In the beginning<e><O> בְּרֵאשִׁ֖ית<o><T> bə·rê·šîṯ<t><S>7225</S>",
+            "<E> God<e><O> אֱלֹהִ֑ים<o><T> ’ĕ·lō·hîm<t><S>430</S>",
+            "<E> created<e><O> בָּרָ֣א<o><T> bā·rā<t><S>1254</S>",
+            "<E> the heavens<e><O> הַשָּׁמַ֖יִם<o><T> haš·šā·ma·yim<t><S>8064</S>",
+            "<E> the earth.<e><O> הָאָֽרֶץ׃<o><T> hā·’ā·reṣ<t><S>776</S>",
+        );
+        let (spans, _) = graphe_domain::markup::verse_spans(text, true, "H");
+        let ctx = egui::Context::default();
+        crate::paint::install_fonts(&ctx);
+        let _ = ctx.run_test_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for width in [740.0, 320.0] {
+                    let palette = graphe_domain::theme::palette(false);
+                    let layout = verse_layout(ui, &spans, width, 20.0, palette);
+                    let origin = egui::pos2(36.0, 4.0);
+                    // Use the painted digits, independently of the saved hit offsets.
+                    for code in ["H7225", "H430", "H1254", "H8064", "H776"] {
+                        let (row, start) = layout
+                            .galley
+                            .rows
+                            .iter()
+                            .find_map(|row| {
+                                row.glyphs
+                                    .windows(code.len())
+                                    .position(|glyphs| {
+                                        glyphs.iter().map(|g| g.chr).eq(code.chars())
+                                    })
+                                    .map(|start| (row, start))
+                            })
+                            .unwrap();
+                        for glyph in &row.glyphs[start..start + code.len()] {
+                            let pos = origin
+                                + row.pos.to_vec2()
+                                + glyph.logical_rect().center().to_vec2();
+                            assert_eq!(
+                                super::strong_at(&layout, origin, pos)
+                                    .map(|hit| hit.display.as_str()),
+                                Some(code),
+                                "{code} at {pos:?}, width {width}"
+                            );
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn narrow_hebrew_rows_keep_the_tag_visible_and_the_number_on_the_right() {
+        let ctx = egui::Context::default();
+        crate::paint::install_fonts(&ctx);
+        let _ = ctx.run_test_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let palette = graphe_domain::theme::palette(false);
+                let spans = [VerseSpan::Text("וַיִּֽהְי֤וּ".into()), strong("H1961")];
+                let width = 72.0;
+                let row = egui::Rect::from_min_size(
+                    egui::pos2(10.0, 10.0),
+                    egui::vec2(width + super::VERSE_NUM_W, 48.0),
+                );
+                let layout = verse_layout(ui, &spans, width, 24.0, palette);
+                let origin = super::verse_galley_origin(row, width, &layout);
+                let number =
+                    super::paint_verse_number(ui, row, &layout, 178, 28.0, egui::Color32::WHITE);
+                let body = layout.galley.rect.translate(origin.to_vec2());
+                assert!(number.left() > body.right());
+                assert!(body.left() >= row.left());
+                let (left, right) = row_glyph_x_range(&layout.galley, 0, "H1961");
+                let pos = egui::pos2(origin.x + (left + right) / 2.0, body.center().y);
+                assert_eq!(
+                    super::strong_at(&layout, origin, pos).map(|hit| hit.display.as_str()),
+                    Some("H1961")
+                );
+            });
+        });
     }
 
     #[test]
